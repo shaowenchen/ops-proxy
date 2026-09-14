@@ -234,6 +234,10 @@ func connectToPeer(peerAddr string, registrations []struct {
 		conn := link.Conn
 		logging.Logf("Connected to peer %s", link.Addr)
 
+		// Serializes writes to this control connection: the heartbeat goroutine
+		// below and any other writer must not interleave lines on the stream.
+		var connMu sync.Mutex
+
 		// Build registration message with peer_id and peer_addr
 		regs := make([]protocol.Registration, 0, len(registrations))
 		peerID := logging.GetPeerID()
@@ -359,17 +363,21 @@ func connectToPeer(peerAddr string, registrations []struct {
 
 		// Re-register periodically
 		stopReg := make(chan struct{})
+		defer close(stopReg)
 		go func() {
 			ticker := time.NewTicker(heartbeatInterval)
 			defer ticker.Stop()
 			for {
 				select {
 				case <-ticker.C:
+					// Hold the shared conn mutex: the proxy path writes FORWARD
+					// commands on this same control connection, and interleaving
+					// the two lines would corrupt the protocol stream.
+					connMu.Lock()
 					_, _ = conn.Write([]byte(registration))
+					connMu.Unlock()
 					if cfg != nil && cfg.Log.Level == "debug" {
-						if cfg != nil && cfg.Log.Level == "debug" {
-							logging.Logf("[debug] heartbeat sent to server:%s interval=%s", link.Addr, heartbeatInterval)
-						}
+						logging.Logf("[debug] heartbeat sent to server:%s interval=%s", link.Addr, heartbeatInterval)
 					}
 				case <-stopReg:
 					return
@@ -379,7 +387,6 @@ func connectToPeer(peerAddr string, registrations []struct {
 
 		// Handle control messages (use the same reader to continue reading)
 		err = handleConnectionWithReader(conn, reader, link.Addr, cfg, proxyServer)
-		close(stopReg)
 		if err != nil {
 			logging.Logf("Connection to %s error: %v, will reconnect", link.Addr, err)
 		}

@@ -35,6 +35,12 @@ func NormalizeBackendAddr(addr string, defaultHost string) string {
 			// Design requirement: don't use default value, return empty
 			return ""
 		}
+		// SplitHostPort accepts any port string, so validate it here: without
+		// this, "host:abc", "host:" and "host:99999" register successfully and
+		// only fail later at dial time, which is much harder to diagnose.
+		if !isPortNumber(port) {
+			return ""
+		}
 		return net.JoinHostPort(host, port)
 	}
 

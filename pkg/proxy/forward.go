@@ -27,13 +27,14 @@ func (bc *BufferedConn) Read(b []byte) (n int, err error) {
 func DetectProtocolAndRoute(data []byte, getDefaultClient func() string, extractHost func([]byte) string, extractSNI func([]byte) string) (protocol, clientName string) {
 	// Try to detect HTTP/HTTPS
 	if len(data) >= 4 {
-		// Check for HTTP methods
-		maxLen := 7
-		if len(data) < maxLen {
-			maxLen = len(data)
-		}
-		method := string(data[:maxLen])
-		if len(method) >= 7 && method[:7] == "CONNECT" {
+		// Check for HTTP methods.
+		//
+		// Use HasPrefix, not fixed-width slicing: method is capped at 7 bytes,
+		// so an index like method[:6] panics for short input. That is reachable
+		// from the network by any client - "PUT" (3 bytes) or "HEAD" (4 bytes)
+		// are perfectly valid HTTP methods and would take the process down.
+		method := string(data)
+		if strings.HasPrefix(method, "CONNECT") {
 			// HTTP CONNECT (forward proxy)
 			protocol = "http_connect"
 			// Route by host (without port) for observability; server may choose an egress client instead.
@@ -42,8 +43,10 @@ func DetectProtocolAndRoute(data []byte, getDefaultClient func() string, extract
 			}
 			return
 		}
-		if len(method) >= 3 && (method[:3] == "GET" || method[:4] == "POST" || method[:4] == "PUT" ||
-			method[:6] == "DELETE" || method[:4] == "HEAD" || method[:7] == "OPTIONS") {
+		if strings.HasPrefix(method, "GET") || strings.HasPrefix(method, "POST") ||
+			strings.HasPrefix(method, "PUT") || strings.HasPrefix(method, "DELETE") ||
+			strings.HasPrefix(method, "HEAD") || strings.HasPrefix(method, "OPTIONS") ||
+			strings.HasPrefix(method, "PATCH") || strings.HasPrefix(method, "TRACE") {
 			// HTTP protocol - parse Host header
 			protocol = "http"
 			clientName = extractHost(data)

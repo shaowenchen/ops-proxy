@@ -94,8 +94,23 @@ func (s *ProxyServer) HandleClientRegistration(conn net.Conn, cfg *config.Config
 			logging.Logf("[debug] DATA connection matched (remote=%s proxy_id=%s)", clientIP, proxyID)
 		}
 		// Hand off the connection to the waiting proxy goroutine.
-		ch <- conn
-		return
+		//
+		// Ownership transfers only if the waiter is still there. It may already
+		// have timed out and returned - cleanupPending() can't remove the entry
+		// because we deleted it above - and since ch is buffered (cap 1) this
+		// send succeeds regardless. Without this check the connection would be
+		// parked in a channel nobody reads and leaked forever.
+		select {
+		case ch <- conn:
+			return
+		default:
+			logging.Logf("[data] DATA connection arrived after waiter timed out proxy_id=%s (remote=%s), closing", proxyID, clientIP)
+			if s.collector != nil {
+				s.collector.RecordDataUnexpected()
+			}
+			_ = conn.Close()
+			return
+		}
 	}
 
 	// Otherwise this is a control connection that should send REGISTER lines.
@@ -335,16 +350,7 @@ func (s *ProxyServer) HandleClientRegistration(conn net.Conn, cfg *config.Config
 				// Check if this service is a local service first
 				// If it's local, we should forward directly to the backend
 				// and establish DATA connection back to the requesting peer
-				serviceClient := s.clients[name] // Check clients map first (name is the key there)
-				if serviceClient == nil {
-					// Try to find by name in services map (might be registered with peer_id)
-					for key, client := range s.services {
-						if client != nil && strings.HasPrefix(key, name+"@") {
-							serviceClient = client
-							break
-						}
-					}
-				}
+				serviceClient := s.lookupServiceByName(name)
 
 				// Find the peer connection that sent FORWARD command
 				// The FORWARD command comes through the existing control connection (conn)
@@ -352,53 +358,23 @@ func (s *ProxyServer) HandleClientRegistration(conn net.Conn, cfg *config.Config
 				// PeerAddr is not used to establish new connection, but to identify the peer
 				// DATA connection should be established through the existing connection mechanism
 
-				// Find peer info from the control connection
-				// The connection (conn) is the control connection that sent FORWARD
-				// We can find the peer's info from peerServices or services map using this connection
-				var peerConn net.Conn = conn
-				var peerSvcInfo *types.PeerServices
-
-				// Try to find peer info from peerServices map by connection
-				for peerIP, peerSvc := range s.peerServices {
-					if peerSvc != nil && peerSvc.Conn == conn {
-						peerSvcInfo = peerSvc
+				// Resolve the requester's dial-back address (the address its proxy listener
+				// is bound to). The FORWARD command arrives on the peer's *control* connection,
+				// whose RemoteAddr() is an ephemeral source port the peer is NOT listening on -
+				// dialing it always fails with "connection refused". The real address is the
+				// PeerAddr advertised in that peer's REGISTER/SYNC and stored in the service
+				// entries, so resolve it through the connection rather than falling back to it.
+				sourcePeerAddr := s.findPeerAddrByConn(conn)
+				if sourcePeerAddr == "" {
+					// Fallback: use the control connection's remote address. This is usually
+					// wrong (ephemeral port) - retain it only so we still produce a clear
+					// dial error for peers that never advertised a PeerAddr.
+					if conn != nil && conn.RemoteAddr() != nil {
+						sourcePeerAddr = conn.RemoteAddr().String()
 						if cfg != nil && cfg.Log.Level == "debug" {
-							logging.Logf("[debug] found peer from peerServices peer_ip=%s peer_id=%s peer_addr=%s", peerIP, peerSvc.PeerID, peerSvc.PeerAddr)
-						}
-						break
-					}
-				}
-
-				// If not found in peerServices, try to find from services map
-				if peerSvcInfo == nil {
-					for key, client := range s.services {
-						if client != nil && client.Conn == conn && client.IP != "local" {
-							// Found a service from this connection, try to get peer info
-							connRemoteIP := client.IP
-							if peerSvc, exists := s.peerServices[connRemoteIP]; exists && peerSvc != nil {
-								peerSvcInfo = peerSvc
-								if cfg != nil && cfg.Log.Level == "debug" {
-									logging.Logf("[debug] found peer from services key=%s peer_ip=%s peer_id=%s", key, connRemoteIP, peerSvc.PeerID)
-								}
-								break
-							}
+							logging.Logf("[debug] using control connection address as peer_addr=%s (peer did not advertise a PeerAddr)", sourcePeerAddr)
 						}
 					}
-				}
-
-				// Get peer's bind address for DATA connection
-				// This is the address where the peer listens for DATA connections
-				sourcePeerAddr := ""
-				if peerSvcInfo != nil && peerSvcInfo.PeerAddr != "" {
-					sourcePeerAddr = peerSvcInfo.PeerAddr
-					if cfg != nil && cfg.Log.Level == "debug" {
-						logging.Logf("[debug] using peer_addr=%s from peerServices peer_id=%s", sourcePeerAddr, peerSvcInfo.PeerID)
-					}
-				} else if peerConn != nil && peerConn.RemoteAddr() != nil {
-					// Fallback: use control connection's remote address
-					// This assumes the peer's bind address is the same as control connection address
-					sourcePeerAddr = peerConn.RemoteAddr().String()
-					logging.Logf("[error] using control connection address as peer_addr=%s (peer may not have sent SYNC with PeerAddr)", sourcePeerAddr)
 				}
 
 				if sourcePeerAddr == "" {
@@ -465,6 +441,60 @@ func (s *ProxyServer) HandleClientRegistration(conn net.Conn, cfg *config.Config
 	}
 }
 
+// lookupServiceByName returns the service registered under name, preferring the
+// clients map and falling back to a name@source scan of the services map.
+// Safe for concurrent use; callers must not already hold s.mu.
+func (s *ProxyServer) lookupServiceByName(name string) *types.ClientInfo {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.lookupServiceByNameLocked(name)
+}
+
+// lookupServiceByNameLocked is the lock-free implementation of lookupServiceByName.
+// Callers must hold s.mu (read or write).
+func (s *ProxyServer) lookupServiceByNameLocked(name string) *types.ClientInfo {
+	if client, ok := s.clients[name]; ok {
+		return client
+	}
+	// Try to find by name in services map (might be registered with peer_id)
+	for key, client := range s.services {
+		if client != nil && strings.HasPrefix(key, name+"@") {
+			return client
+		}
+	}
+	return nil
+}
+
+// findActiveConnForPeerLocked returns an active connection already registered for
+// peerIP, or nil. Callers must hold s.mu (read or write).
+func (s *ProxyServer) findActiveConnForPeerLocked(peerIP string, cfg *config.Config) net.Conn {
+	for key, svc := range s.services {
+		if svc != nil && svc.IP == peerIP {
+			if cfg != nil && cfg.Log.Level == "debug" {
+				logging.Logf("[debug] found service from peer key=%s ip=%s conn=%v connected=%t", key, svc.IP, svc.Conn != nil, svc.Connected)
+			}
+			if svc.Conn != nil && svc.Connected {
+				if cfg != nil && cfg.Log.Level == "debug" {
+					logging.Logf("[debug] using existing connection for peer_ip=%s", peerIP)
+				}
+				return svc.Conn
+			}
+		}
+	}
+	return nil
+}
+
+// hasServiceOnConnLocked reports whether any service is registered on conn.
+// Callers must hold s.mu (read or write).
+func (s *ProxyServer) hasServiceOnConnLocked(conn net.Conn) bool {
+	for _, svc := range s.services {
+		if svc != nil && svc.Conn == conn {
+			return true
+		}
+	}
+	return false
+}
+
 // processSync processes a SYNC command from a remote peer
 // According to design document:
 // 1. Peer A receives SYNC command
@@ -509,20 +539,9 @@ func (s *ProxyServer) processSync(peerIP string, regs []protocol.Registration, c
 		if cfg != nil && cfg.Log.Level == "debug" {
 			logging.Logf("[debug] SYNC conn is nil, searching for peer connection peer_id=%s peer_ip=%s", syncPeerID, peerIP)
 		}
-		for key, svc := range s.services {
-			if svc != nil && svc.IP == peerIP {
-				if cfg != nil && cfg.Log.Level == "debug" {
-					logging.Logf("[debug] found service from peer key=%s ip=%s conn=%v connected=%t", key, svc.IP, svc.Conn != nil, svc.Connected)
-				}
-				if svc.Conn != nil && svc.Connected {
-					peerConn = svc.Conn
-					if cfg != nil && cfg.Log.Level == "debug" {
-						logging.Logf("[debug] using existing connection for peer_id=%s peer_ip=%s", syncPeerID, peerIP)
-					}
-					break
-				}
-			}
-		}
+		s.mu.RLock()
+		peerConn = s.findActiveConnForPeerLocked(peerIP, cfg)
+		s.mu.RUnlock()
 	}
 
 	// If still no connection, try to find by matching the connection's remote address
@@ -539,14 +558,11 @@ func (s *ProxyServer) processSync(peerIP string, regs []protocol.Registration, c
 			if cfg != nil && cfg.Log.Level == "debug" {
 				logging.Logf("[debug] trying to find connection by remote IP peerIP=%s connRemoteIP=%s", peerIP, connRemoteIP)
 			}
-			for key, svc := range s.services {
-				if svc != nil && svc.Conn == conn {
-					if cfg != nil && cfg.Log.Level == "debug" {
-						logging.Logf("[debug] found connection match key=%s ip=%s", key, svc.IP)
-					}
-					peerConn = conn
-					break
-				}
+			s.mu.RLock()
+			onConn := s.hasServiceOnConnLocked(conn)
+			s.mu.RUnlock()
+			if onConn {
+				peerConn = conn
 			}
 		}
 	}
@@ -580,6 +596,12 @@ func (s *ProxyServer) processSync(peerIP string, regs []protocol.Registration, c
 
 	// Step 1: Update peerServices map (store Peer B's complete service list and connection info)
 	// Also store by connection's RemoteAddr IP if different from peerIP (for load balancer scenarios)
+	//
+	// Hold the write lock across the whole peerServices mutation and the Step 2
+	// registration below: registerLocked writes s.services and s.clients, so the two
+	// updates must form one atomic block (and must not re-acquire mu).
+	s.mu.Lock()
+
 	peerSvc, exists := s.peerServices[peerIP]
 	if !exists {
 		peerSvc = &types.PeerServices{
@@ -640,6 +662,7 @@ func (s *ProxyServer) processSync(peerIP string, regs []protocol.Registration, c
 		}
 	}
 	peerSvc.LastSync = time.Now().Unix()
+	syncCount := len(peerSvc.Services)
 
 	// Step 2: Also register to services map (for routing lookup)
 	// This allows the service to be found during routing
@@ -653,10 +676,11 @@ func (s *ProxyServer) processSync(peerIP string, regs []protocol.Registration, c
 			logging.Logf("[debug] registering synced service name=%q backend=%q from=%s",
 				name, backend, peerIP)
 		}
-		s.RegisterClientByNameWithPeerInfo(name, peerIP, backend, peerConn, syncPeerID, syncPeerAddr)
+		s.registerClientLocked(name, peerIP, backend, peerConn, syncPeerID, syncPeerAddr)
 	}
+	s.mu.Unlock()
 
-	logging.Logf("[sync] updated %d service(s) from %s", len(peerSvc.Services), peerIP)
+	logging.Logf("[sync] updated %d service(s) from %s", syncCount, peerIP)
 
 	// Step 3: Print full peerServices map structure
 	// Design doc requirement: print complete peerServices map structure
@@ -862,6 +886,9 @@ func (s *ProxyServer) findPeerAddrByConn(conn net.Conn) string {
 		logging.Logf("[server] findPeerAddrByConn: conn is nil")
 		return ""
 	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 
 	connRemote := "unknown"
 	if conn.RemoteAddr() != nil {

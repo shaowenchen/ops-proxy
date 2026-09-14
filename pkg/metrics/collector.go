@@ -242,7 +242,20 @@ func (c *Collector) DecActiveConnection(clientName string) {
 	}
 }
 
-// RecordProxyError records a proxy/tunnel error by reason (low cardinality).
+// UnregisteredServiceLabel is the client_name label used when a request does not
+// match any registered service.
+//
+// The extracted Host/SNI is attacker-controlled, so using it as a label lets an
+// unauthenticated client create unbounded series (and unbounded growth of
+// proxyErrorsByKey) by sending requests with random Host headers. Requests that
+// name no known service are collapsed into this single bucket instead.
+const UnregisteredServiceLabel = "unregistered"
+
+// RecordProxyError records a proxy/tunnel error by reason.
+//
+// clientName must be a registered service name or UnregisteredServiceLabel -
+// never a raw value taken from the request, or the label set grows without
+// bound.
 func (c *Collector) RecordProxyError(clientName, reason string) {
 	c.metricsLock.Lock()
 	defer c.metricsLock.Unlock()

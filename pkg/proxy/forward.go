@@ -109,6 +109,32 @@ func ExtractConnectHostPort(data []byte) (host string, port string, ok bool) {
 	return h, p, true
 }
 
+// NormalizeHost strips an optional port and canonicalizes a Host/SNI value for
+// routing lookup.
+//
+// Uses SplitHostPort rather than "cut at the first colon": an IPv6 literal such
+// as [::1]:6443 would otherwise be truncated to "[" and never match a service.
+// Bracketed literals without a port ("[fe80::1]") are unwrapped, and a trailing
+// root dot is removed so "example.com." matches a service named "example.com".
+func NormalizeHost(host string) string {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return ""
+	}
+
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		// Bracketed IPv6 literal with no port, e.g. "[fe80::1]".
+		host = host[1 : len(host)-1]
+	}
+
+	// Strip the dot after any port is removed, so "example.com.:6443" also
+	// reduces to "example.com".
+	host = strings.TrimSuffix(host, ".")
+	return host
+}
+
 // ExtractHostFromHTTP extracts Host header from HTTP data
 func ExtractHostFromHTTP(data []byte) string {
 	// Simple HTTP header parsing
@@ -116,12 +142,12 @@ func ExtractHostFromHTTP(data []byte) string {
 	lines := strings.Split(headerStr, "\r\n")
 	for _, line := range lines {
 		if strings.HasPrefix(strings.ToLower(line), "host:") {
+			// A Host header may carry a comma-separated list; the first is authoritative.
 			host := strings.TrimSpace(line[5:])
-			// Remove port if present
-			if idx := strings.Index(host, ":"); idx != -1 {
+			if idx := strings.Index(host, ","); idx != -1 {
 				host = host[:idx]
 			}
-			return host
+			return NormalizeHost(host)
 		}
 	}
 	return ""

@@ -63,6 +63,35 @@ func NormalizeBackendAddr(addr string, defaultHost string) string {
 //  3) name:ip:port             -> name=name, backend=ip:port (e.g., "example-redis:127.0.0.1:6379")
 //
 // If an item has no ":" (legacy fallback), defaultName is used as the routing name.
+// splitNameBackend splits a SERVICE_ADDR entry into its name and backend parts.
+//
+// The split point is the first colon that is not inside a bracketed IPv6
+// literal. Splitting naively at the first colon mangles IPv6 addresses:
+// "[::1]:18081" would yield name="[" and backend=":1]:18081", silently
+// registering a service whose name can never match a Host/SNI.
+//
+// found reports whether a separator was present at all, which distinguishes
+// "backend.local" (no separator; the entry is itself the address) from
+// "name:" (a separator with an empty backend, which must be rejected).
+func splitNameBackend(part string) (name, backend string, found bool) {
+	depth := 0
+	for i := 0; i < len(part); i++ {
+		switch part[i] {
+		case '[':
+			depth++
+		case ']':
+			if depth > 0 {
+				depth--
+			}
+		case ':':
+			if depth == 0 {
+				return strings.TrimSpace(part[:i]), strings.TrimSpace(part[i+1:]), true
+			}
+		}
+	}
+	return strings.TrimSpace(part), "", false
+}
+
 func ParseBackendAddrString(s string, defaultName string) []BackendConfig {
 	out := make([]BackendConfig, 0)
 	if strings.TrimSpace(s) == "" {
@@ -76,17 +105,15 @@ func ParseBackendAddrString(s string, defaultName string) []BackendConfig {
 			continue
 		}
 
-		idx := strings.Index(part, ":")
-		if idx == -1 {
+		name, backend, found := splitNameBackend(part)
+		if !found {
+			// No separator: the entry is itself the address, named by defaultName.
 			out = append(out, BackendConfig{
 				Name:    strings.TrimSpace(defaultName),
 				Address: part,
 			})
 			continue
 		}
-
-		name := strings.TrimSpace(part[:idx])
-		backend := strings.TrimSpace(part[idx+1:])
 		if name == "" {
 			name = strings.TrimSpace(defaultName)
 		}
@@ -98,18 +125,29 @@ func ParseBackendAddrString(s string, defaultName string) []BackendConfig {
 		
 		// Case 1: name:port => name:port
 		if !strings.Contains(backend, ":") && isPortNumber(backend) {
-			backend = net.JoinHostPort(name, backend)
+			backend = net.JoinHostPort(unbracket(name), backend)
 		} else if !strings.Contains(backend, ":") {
 			// Case 2: name:host => host:80
 			backend = net.JoinHostPort(backend, "80")
 		}
 
 		out = append(out, BackendConfig{
-			Name:    name,
+			Name:    unbracket(name),
 			Address: backend,
 		})
 	}
 
 	return out
+}
+
+// unbracket strips the surrounding brackets from an IPv6 literal.
+//
+// Host/SNI values are normalized the same way (see proxy.NormalizeHost), so a
+// service registered as "[::1]" is looked up by the name "::1".
+func unbracket(host string) string {
+	if len(host) >= 2 && strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		return host[1 : len(host)-1]
+	}
+	return host
 }
 

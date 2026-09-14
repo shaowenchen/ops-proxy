@@ -15,6 +15,7 @@ import (
 
 	"github.com/ops-proxy/pkg/config"
 	"github.com/ops-proxy/pkg/logging"
+	"github.com/ops-proxy/pkg/metrics"
 	wire "github.com/ops-proxy/pkg/protocol"
 	"github.com/ops-proxy/pkg/proxy"
 	"github.com/ops-proxy/pkg/types"
@@ -190,12 +191,9 @@ func (s *ProxyServer) handleProxyConnectionFromInitial(conn net.Conn, cfg *confi
 		return host
 	}
 	extractSNI := func(data []byte) string {
-		sni := proxy.ExtractSNI(data)
-		if sni != "" {
-			if h, _, err := net.SplitHostPort(sni); err == nil {
-				sni = h
-			}
-		}
+		// NormalizeHost handles port stripping (including IPv6 literals) and the
+		// trailing-root-dot case, so SNI and Host resolve identically.
+		sni := proxy.NormalizeHost(proxy.ExtractSNI(data))
 		if cfg != nil && cfg.Log.Level == "debug" && sni != "" {
 			logging.Logf("[debug] extracted TLS SNI=%q from %s", sni, remote)
 		}
@@ -433,16 +431,15 @@ func (s *ProxyServer) handleProxyConnectionFromInitial(conn net.Conn, cfg *confi
 			logging.Logf("[debug] client not found (remote=%s name=%s protocol=%s)", remote, clientName, protocol)
 		}
 		if s.collector != nil {
-			s.collector.RecordProxyError(clientName, "no_client")
+			// Do not label with clientName: nothing matched, so it is an arbitrary
+			// attacker-supplied Host and would blow up the series count.
+			s.collector.RecordProxyError(metrics.UnregisteredServiceLabel, "no_client")
 		}
 		// No fallback - if service not found, return error
 		if client == nil {
 			logging.Logf("[tunnel] No client available for proxy")
 			if cfg != nil && cfg.Log.Level == "debug" {
 				logging.Logf("[debug] no client available (remote=%s protocol=%s)", remote, protocol)
-			}
-			if s.collector != nil {
-				s.collector.RecordProxyError(clientName, "no_client")
 			}
 			// Return error response for HTTP requests
 			if protocol == "http" || protocol == "http_connect" {

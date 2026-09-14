@@ -109,3 +109,46 @@ func TestParseBackendAddrStringSkipsEmptyBackend(t *testing.T) {
 		t.Errorf("got %#v, want empty (empty backend must be skipped)", got)
 	}
 }
+
+func TestParseBackendAddrStringIPv6(t *testing.T) {
+	// Naive splitting at the first colon mangled IPv6: "[::1]:18081" used to
+	// yield name="[" and backend=":1]:18081", so the service registered under a
+	// name no Host/SNI could ever match.
+	cases := []struct {
+		name string
+		in   string
+		want []BackendConfig
+	}{
+		{
+			// The name is stored unbracketed so it matches what NormalizeHost
+			// derives from a "Host: [::1]:18081" request header.
+			name: "bracketed ipv6 as address only",
+			in:   "[::1]:18081",
+			want: []BackendConfig{{Name: "::1", Address: "[::1]:18081"}},
+		},
+		{
+			name: "name with bracketed ipv6 backend",
+			in:   "svc:[2001:db8::1]:80",
+			want: []BackendConfig{{Name: "svc", Address: "[2001:db8::1]:80"}},
+		},
+		{
+			name: "mixed ipv6 and hostname",
+			in:   "a:[::1]:80,b:backend.local:81",
+			want: []BackendConfig{{Name: "a", Address: "[::1]:80"}, {Name: "b", Address: "backend.local:81"}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ParseBackendAddrString(tc.in, "")
+			if len(got) != len(tc.want) {
+				t.Fatalf("ParseBackendAddrString(%q) = %#v, want %#v", tc.in, got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Errorf("entry %d = %#v, want %#v", i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}

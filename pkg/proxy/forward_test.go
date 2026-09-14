@@ -91,3 +91,58 @@ func TestDetectProtocolAndRouteFallsBackToTCP(t *testing.T) {
 		t.Errorf("name = %q, want empty (no default client)", name)
 	}
 }
+
+// TestNormalizeHost covers port stripping and canonicalization for the Host and
+// SNI routing paths.
+//
+// The original code stripped the port by cutting at the first colon, which
+// wrecked IPv6 literals: "[::1]:6443" became "[" and "[2001:db8::1]:8080"
+// became "[2001", so those requests silently failed to route.
+func TestNormalizeHost(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"example.com", "example.com"},
+		{"example.com:6443", "example.com"},
+		{"example.com.", "example.com"},
+		{"example.com.:6443", "example.com"},
+		{"  example.com:80  ", "example.com"},
+		{"10.0.0.1:8080", "10.0.0.1"},
+		// IPv6 literals - the cases that used to be truncated.
+		{"[::1]:6443", "::1"},
+		{"[2001:db8::1]:8080", "2001:db8::1"},
+		{"[fe80::1]", "fe80::1"},
+		{"::1", "::1"},
+		{"", ""},
+		{"   ", ""},
+	}
+
+	for _, tc := range cases {
+		if got := NormalizeHost(tc.in); got != tc.want {
+			t.Errorf("NormalizeHost(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestExtractHostFromHTTPWithIPv6(t *testing.T) {
+	cases := []struct {
+		req  string
+		want string
+	}{
+		{"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n", "example.com"},
+		{"GET / HTTP/1.1\r\nHost: example.com:6443\r\n\r\n", "example.com"},
+		{"GET / HTTP/1.1\r\nHost: [::1]:6443\r\n\r\n", "::1"},
+		{"GET / HTTP/1.1\r\nHost: [2001:db8::1]:8080\r\n\r\n", "2001:db8::1"},
+		{"GET / HTTP/1.1\r\nHost: example.com:80, other.com\r\n\r\n", "example.com"},
+		{"GET / HTTP/1.1\r\nhost: EXAMPLE.COM:80\r\n\r\n", "EXAMPLE.COM"},
+		{"GET / HTTP/1.1\r\nX-Other: 1\r\n\r\n", ""},
+	}
+
+	for _, tc := range cases {
+		got := ExtractHostFromHTTP([]byte(tc.req))
+		if got != tc.want {
+			t.Errorf("ExtractHostFromHTTP(%q) = %q, want %q", tc.req, got, tc.want)
+		}
+	}
+}

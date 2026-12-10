@@ -23,6 +23,15 @@ Notes:
 - **`ops_proxy_client_info{namespace,node,pod}`** (gauge)  
   Client-side process marker (always 1). Exported on the unified `/metrics` endpoint so dashboards can discover pods that run the outbound peer client.
 
+- **`ops_proxy_client_peer_connected{remote_peer,namespace,node,pod}`** (gauge)  
+  Control link connection status to each configured `REMOTE_PEER_ADDR`: 1 = registered/connected, 0 = disconnected.
+
+- **`ops_proxy_client_peer_reconnects_total{remote_peer,reason,namespace,node,pod}`** (counter)  
+  Total reconnect/disconnect transitions on the outbound peer control link (`register_write_error`, `register_ack_error`, `register_rejected`, `heartbeat_write_error`, `control_read_error`, `control_closed`).
+
+- **`ops_proxy_client_peer_heartbeats_total{remote_peer,namespace,node,pod}`** (counter)  
+  Total periodic REGISTER heartbeats successfully written on the outbound control link.
+
 - **`ops_proxy_client_up{client_name,namespace,node,pod}`** (gauge)  
   Per-name connection status: 1 = connected, 0 = disconnected.
 
@@ -42,6 +51,21 @@ Notes:
 
 - **`ops_proxy_client_active_forwards{client_name,namespace,node,pod}`** (gauge)  
   In-flight forward handlers.
+
+- **`ops_proxy_client_forward_bytes_tx_total{client_name,namespace,node,pod}`** (counter)  
+  Total bytes sent from the local backend to the remote peer over DATA channels.
+
+- **`ops_proxy_client_forward_bytes_rx_total{client_name,namespace,node,pod}`** (counter)  
+  Total bytes received from the remote peer and sent to the local backend over DATA channels.
+
+- **`ops_proxy_client_forward_duration_seconds{client_name,namespace,node,pod}`** (gauge)  
+  Average client-side forward bridge duration in seconds.
+
+- **`ops_proxy_client_backend_dial_seconds{client_name,namespace,node,pod}`** (gauge)  
+  Average local backend TCP dial duration in seconds.
+
+- **`ops_proxy_client_data_dial_seconds{client_name,namespace,node,pod}`** (gauge)  
+  Average DATA channel TCP dial-back duration to the remote peer in seconds.
 
 ## Proxy traffic (listening peer side)
 
@@ -90,6 +114,9 @@ Label set on export: `client_name`, `namespace`, `node`, `pod` (plus `protocol` 
 
 - **`ops_proxy_pending_data_connections{namespace,node,pod}`** (gauge)  
   Current number of pending proxy-ids waiting for DATA connection.
+
+- **`ops_proxy_data_wait_seconds{client_name,namespace,node,pod}`** (gauge)  
+  Average wait time from sending `FORWARD` to matching the incoming `DATA` connection in seconds.
 
 ## Proxy / tunnel errors (listening peer side)
 

@@ -27,13 +27,14 @@ func (bc *BufferedConn) Read(b []byte) (n int, err error) {
 func DetectProtocolAndRoute(data []byte, getDefaultClient func() string, extractHost func([]byte) string, extractSNI func([]byte) string) (protocol, clientName string) {
 	// Try to detect HTTP/HTTPS
 	if len(data) >= 4 {
-		// Check for HTTP methods
-		maxLen := 7
-		if len(data) < maxLen {
-			maxLen = len(data)
-		}
-		method := string(data[:maxLen])
-		if len(method) >= 7 && method[:7] == "CONNECT" {
+		// Check for HTTP methods.
+		//
+		// Use HasPrefix, not fixed-width slicing: method is capped at 7 bytes,
+		// so an index like method[:6] panics for short input. That is reachable
+		// from the network by any client - "PUT" (3 bytes) or "HEAD" (4 bytes)
+		// are perfectly valid HTTP methods and would take the process down.
+		method := string(data)
+		if strings.HasPrefix(method, "CONNECT") {
 			// HTTP CONNECT (forward proxy)
 			protocol = "http_connect"
 			// Route by host (without port) for observability; server may choose an egress client instead.
@@ -42,8 +43,10 @@ func DetectProtocolAndRoute(data []byte, getDefaultClient func() string, extract
 			}
 			return
 		}
-		if len(method) >= 3 && (method[:3] == "GET" || method[:4] == "POST" || method[:4] == "PUT" ||
-			method[:6] == "DELETE" || method[:4] == "HEAD" || method[:7] == "OPTIONS") {
+		if strings.HasPrefix(method, "GET") || strings.HasPrefix(method, "POST") ||
+			strings.HasPrefix(method, "PUT") || strings.HasPrefix(method, "DELETE") ||
+			strings.HasPrefix(method, "HEAD") || strings.HasPrefix(method, "OPTIONS") ||
+			strings.HasPrefix(method, "PATCH") || strings.HasPrefix(method, "TRACE") {
 			// HTTP protocol - parse Host header
 			protocol = "http"
 			clientName = extractHost(data)
@@ -106,6 +109,32 @@ func ExtractConnectHostPort(data []byte) (host string, port string, ok bool) {
 	return h, p, true
 }
 
+// NormalizeHost strips an optional port and canonicalizes a Host/SNI value for
+// routing lookup.
+//
+// Uses SplitHostPort rather than "cut at the first colon": an IPv6 literal such
+// as [::1]:6443 would otherwise be truncated to "[" and never match a service.
+// Bracketed literals without a port ("[fe80::1]") are unwrapped, and a trailing
+// root dot is removed so "example.com." matches a service named "example.com".
+func NormalizeHost(host string) string {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return ""
+	}
+
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		// Bracketed IPv6 literal with no port, e.g. "[fe80::1]".
+		host = host[1 : len(host)-1]
+	}
+
+	// Strip the dot after any port is removed, so "example.com.:6443" also
+	// reduces to "example.com".
+	host = strings.TrimSuffix(host, ".")
+	return host
+}
+
 // ExtractHostFromHTTP extracts Host header from HTTP data
 func ExtractHostFromHTTP(data []byte) string {
 	// Simple HTTP header parsing
@@ -113,12 +142,12 @@ func ExtractHostFromHTTP(data []byte) string {
 	lines := strings.Split(headerStr, "\r\n")
 	for _, line := range lines {
 		if strings.HasPrefix(strings.ToLower(line), "host:") {
+			// A Host header may carry a comma-separated list; the first is authoritative.
 			host := strings.TrimSpace(line[5:])
-			// Remove port if present
-			if idx := strings.Index(host, ":"); idx != -1 {
+			if idx := strings.Index(host, ","); idx != -1 {
 				host = host[:idx]
 			}
-			return host
+			return NormalizeHost(host)
 		}
 	}
 	return ""

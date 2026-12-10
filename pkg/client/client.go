@@ -230,9 +230,15 @@ func connectToPeer(peerAddr string, registrations []struct {
 	name        string
 	backendAddr string
 }, cfg *config.Config, proxyServer PeerServerInterface) error {
+	recordClientPeerStatus(peerAddr, false)
 	return mesh.RunPeerLink(peerAddr, cfg, func(link mesh.LinkInfo) error {
 		conn := link.Conn
 		logging.Logf("Connected to peer %s", link.Addr)
+		defer recordClientPeerStatus(link.Addr, false)
+
+		// Serializes writes to this control connection: the heartbeat goroutine
+		// below and any other writer must not interleave lines on the stream.
+		var connMu sync.Mutex
 
 		// Build registration message with peer_id and peer_addr
 		regs := make([]protocol.Registration, 0, len(registrations))
@@ -268,6 +274,7 @@ func connectToPeer(peerAddr string, registrations []struct {
 
 		_, err := conn.Write([]byte(registration))
 		if err != nil {
+			recordClientPeerReconnect(link.Addr, "register_write_error")
 			return fmt.Errorf("failed to send registration to %s: %w", link.Addr, err)
 		}
 
@@ -277,18 +284,22 @@ func connectToPeer(peerAddr string, registrations []struct {
 		ackLine, err := reader.ReadString('\n')
 		conn.SetReadDeadline(time.Time{})
 		if err != nil {
+			recordClientPeerReconnect(link.Addr, "register_ack_error")
 			return fmt.Errorf("failed to read acknowledgment from %s: %w", link.Addr, err)
 		}
 
 		ackLine = strings.TrimSpace(ackLine)
 		if !strings.HasPrefix(ackLine, "OK") {
+			recordClientPeerReconnect(link.Addr, "register_rejected")
 			return fmt.Errorf("registration failed to %s: %s", link.Addr, ackLine)
 		}
 
+		recordClientPeerStatus(link.Addr, true)
 		logging.Logf("Successfully registered %d service(s) to peer %s", len(registrations), link.Addr)
 
-		// Server may send SYNC immediately after OK, try to read it (non-blocking with short timeout)
-		// If SYNC is not available yet, it will be read in handleConnection loop
+		// Server may send SYNC immediately after OK, try to read it (non-blocking with short timeout).
+		// Note: If no SYNC arrives yet and a FORWARD command arrives during this 2s window,
+		// handle it immediately rather than dropping it!
 		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 		syncLine, syncErr := reader.ReadString('\n')
 		conn.SetReadDeadline(time.Time{})
@@ -332,8 +343,16 @@ func connectToPeer(peerAddr string, registrations []struct {
 					}
 					proxyServer.LogServicesTable()
 				}
+			} else if proxyID, name, backendAddr, ok := protocol.ParseForwardLine(syncLine); ok {
+				logging.Logf("[forward] received FORWARD command name=%s backend=%s from=server:%s", name, backendAddr, link.Addr)
+				go func(pid, n, backend string) {
+					if err := handleForwardOnce(link.Addr, pid, n, backend, cfg); err != nil {
+						logging.Logf("[error] forward failed name=%s err=%v", n, err)
+					} else {
+						logging.Logf("[forward] completed name=%s", n)
+					}
+				}(proxyID, name, backendAddr)
 			} else if !strings.HasPrefix(syncLine, "OK") && syncLine != "" {
-				// If it's not SYNC and not OK, log it (might be FORWARD or other command)
 				if cfg != nil && cfg.Log.Level == "debug" {
 					logging.Logf("[debug] received unexpected line after OK: %q", syncLine)
 				}
@@ -359,17 +378,28 @@ func connectToPeer(peerAddr string, registrations []struct {
 
 		// Re-register periodically
 		stopReg := make(chan struct{})
+		defer close(stopReg)
 		go func() {
 			ticker := time.NewTicker(heartbeatInterval)
 			defer ticker.Stop()
 			for {
 				select {
 				case <-ticker.C:
-					_, _ = conn.Write([]byte(registration))
+					// Hold the shared conn mutex: the proxy path writes FORWARD
+					// commands on this same control connection, and interleaving
+					// the two lines would corrupt the protocol stream.
+					connMu.Lock()
+					_, hbErr := conn.Write([]byte(registration))
+					connMu.Unlock()
+					if hbErr != nil {
+						recordClientPeerReconnect(link.Addr, "heartbeat_write_error")
+						logging.Logf("[error] heartbeat write failed to server:%s err=%v", link.Addr, hbErr)
+						_ = conn.Close()
+						return
+					}
+					recordClientPeerHeartbeat(link.Addr)
 					if cfg != nil && cfg.Log.Level == "debug" {
-						if cfg != nil && cfg.Log.Level == "debug" {
-							logging.Logf("[debug] heartbeat sent to server:%s interval=%s", link.Addr, heartbeatInterval)
-						}
+						logging.Logf("[debug] heartbeat sent to server:%s interval=%s", link.Addr, heartbeatInterval)
 					}
 				case <-stopReg:
 					return
@@ -379,9 +409,11 @@ func connectToPeer(peerAddr string, registrations []struct {
 
 		// Handle control messages (use the same reader to continue reading)
 		err = handleConnectionWithReader(conn, reader, link.Addr, cfg, proxyServer)
-		close(stopReg)
 		if err != nil {
+			recordClientPeerReconnect(link.Addr, "control_read_error")
 			logging.Logf("Connection to %s error: %v, will reconnect", link.Addr, err)
+		} else {
+			recordClientPeerReconnect(link.Addr, "control_closed")
 		}
 
 		return err
@@ -403,10 +435,15 @@ func getDefaultClientName() string {
 // handleConnectionWithReader handles client connection with an existing reader
 // This allows continuing to read from the same connection after initial registration
 func handleConnectionWithReader(conn net.Conn, reader *bufio.Reader, serverAddress string, cfg *config.Config, proxyServer PeerServerInterface) error {
-	// Read timeout for control connection. Client will re-register every 3s (heartbeat),
-	// Design doc: 30s timeout for detecting peer offline
-	// so the server should be sending either OK/ERROR responses or FORWARD commands.
+	// Read timeout for control connection. Must exceed heartbeat_interval so an idle
+	// control link does not time out between heartbeat OK responses.
 	readTimeout := 30 * time.Second
+	if cfg != nil {
+		readTimeout = cfg.GetRegistrationReadTimeout()
+		if hb := cfg.GetHeartbeatInterval(); readTimeout <= hb {
+			readTimeout = hb * 3
+		}
+	}
 
 	for {
 		conn.SetReadDeadline(time.Now().Add(readTimeout))
@@ -520,6 +557,7 @@ func handleForwardOnce(serverAddress, proxyID, name, backendAddr string, cfg *co
 
 	// Step 1: Connect to backend
 	logging.Logf("[forward] connecting to backend name=%s backend=%s", name, backendAddr)
+	backendDialStart := time.Now()
 	backendConn, err := net.DialTimeout("tcp", backendAddr, dialTimeout)
 	if err != nil {
 		recordClientForwardFail(name, "backend_dial_error")
@@ -527,12 +565,14 @@ func handleForwardOnce(serverAddress, proxyID, name, backendAddr string, cfg *co
 		return fmt.Errorf("dial backend %s: %w", backendAddr, err)
 	}
 	defer backendConn.Close()
+	recordClientBackendDialDuration(name, time.Since(backendDialStart))
 	if cfg != nil && cfg.Log.Level == "debug" {
 		logging.Logf("[debug] backend connected name=%s backend=%s local=%s", name, backendAddr, backendConn.LocalAddr())
 	}
 
 	// Step 2: Connect back to server for DATA channel
 	logging.Logf("[data] connecting DATA channel name=%s from=backend:%s to=server:%s", name, backendAddr, serverAddress)
+	dataDialStart := time.Now()
 	dataConn, err := net.DialTimeout("tcp", serverAddress, dialTimeout)
 	if err != nil {
 		recordClientForwardFail(name, "data_dial_error")
@@ -540,6 +580,7 @@ func handleForwardOnce(serverAddress, proxyID, name, backendAddr string, cfg *co
 		return fmt.Errorf("dial server data %s: %w", serverAddress, err)
 	}
 	defer dataConn.Close()
+	recordClientDataDialDuration(name, time.Since(dataDialStart))
 
 	// Step 3: Send DATA header to identify this connection
 	if _, err := dataConn.Write([]byte(protocol.FormatData(proxyID))); err != nil {
@@ -553,6 +594,7 @@ func handleForwardOnce(serverAddress, proxyID, name, backendAddr string, cfg *co
 	}
 
 	logging.Logf("[forward] bridge started name=%s backend=%s", name, backendAddr)
+	forwardStart := time.Now()
 
 	// Bridge data in both directions
 	errCh := make(chan error, 2)
@@ -589,6 +631,7 @@ func handleForwardOnce(serverAddress, proxyID, name, backendAddr string, cfg *co
 	err2 := <-errCh
 
 	logging.Logf("[forward] bridge completed name=%s bytes_to_server=%d bytes_to_backend=%d", name, bytesToServer, bytesToBackend)
+	recordClientForwardBytes(name, bytesToServer, bytesToBackend, time.Since(forwardStart))
 
 	// Return first non-nil error
 	if err1 != nil && err1 != io.EOF {

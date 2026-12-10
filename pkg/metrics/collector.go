@@ -43,6 +43,7 @@ type Collector struct {
 	dataConnectionsTimeout    *prometheus.Desc
 	dataConnectionsUnexpected *prometheus.Desc
 	pendingDataConnections    *prometheus.Desc
+	dataWaitSeconds           *prometheus.Desc
 
 	// Reverse proxy metrics removed (now handled via SERVICE_ADDR local services)
 
@@ -67,6 +68,8 @@ type Collector struct {
 	forwardCommandsByName   map[string]float64
 	dataMatchedByName       map[string]float64
 	dataTimeoutByName       map[string]float64
+	dataWaitSumByName       map[string]float64
+	dataWaitCountByName     map[string]float64
 	dataUnexpectedTotal     float64
 	pendingDataConnectionsN float64
 
@@ -201,6 +204,12 @@ func NewCollector(getClients func() map[string]interface{}, getClientStatus func
 			[]string{"namespace", "node", "pod"},
 			nil,
 		),
+		dataWaitSeconds: prometheus.NewDesc(
+			"ops_proxy_data_wait_seconds",
+			"Average wait time from FORWARD sent to DATA channel matched in seconds",
+			[]string{"client_name", "namespace", "node", "pod"},
+			nil,
+		),
 		proxyErrorsTotal: prometheus.NewDesc(
 			"ops_proxy_proxy_errors_total",
 			"Total number of proxy/tunnel errors by reason",
@@ -221,6 +230,8 @@ func NewCollector(getClients func() map[string]interface{}, getClientStatus func
 		forwardCommandsByName:   make(map[string]float64),
 		dataMatchedByName:       make(map[string]float64),
 		dataTimeoutByName:       make(map[string]float64),
+		dataWaitSumByName:       make(map[string]float64),
+		dataWaitCountByName:     make(map[string]float64),
 		connectionsActiveByName: make(map[string]float64),
 		proxyErrorsByKey:        make(map[string]float64),
 	}
@@ -242,7 +253,20 @@ func (c *Collector) DecActiveConnection(clientName string) {
 	}
 }
 
-// RecordProxyError records a proxy/tunnel error by reason (low cardinality).
+// UnregisteredServiceLabel is the client_name label used when a request does not
+// match any registered service.
+//
+// The extracted Host/SNI is attacker-controlled, so using it as a label lets an
+// unauthenticated client create unbounded series (and unbounded growth of
+// proxyErrorsByKey) by sending requests with random Host headers. Requests that
+// name no known service are collapsed into this single bucket instead.
+const UnregisteredServiceLabel = "unregistered"
+
+// RecordProxyError records a proxy/tunnel error by reason.
+//
+// clientName must be a registered service name or UnregisteredServiceLabel -
+// never a raw value taken from the request, or the label set grows without
+// bound.
 func (c *Collector) RecordProxyError(clientName, reason string) {
 	c.metricsLock.Lock()
 	defer c.metricsLock.Unlock()
@@ -301,6 +325,15 @@ func (c *Collector) RecordDataMatched(clientName string) {
 	c.dataMatchedByName[clientName]++
 }
 
+// RecordDataWaitDuration records how long forwardOnce waited between sending FORWARD
+// and receiving the matching DATA connection.
+func (c *Collector) RecordDataWaitDuration(clientName string, d time.Duration) {
+	c.metricsLock.Lock()
+	defer c.metricsLock.Unlock()
+	c.dataWaitSumByName[clientName] += d.Seconds()
+	c.dataWaitCountByName[clientName]++
+}
+
 // RecordDataTimeout records a timeout waiting for DATA connection (by registered name).
 func (c *Collector) RecordDataTimeout(clientName string) {
 	c.metricsLock.Lock()
@@ -344,6 +377,7 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.dataConnectionsTimeout
 	ch <- c.dataConnectionsUnexpected
 	ch <- c.pendingDataConnections
+	ch <- c.dataWaitSeconds
 	ch <- c.proxyErrorsTotal
 }
 
@@ -549,6 +583,16 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 		c.pendingDataConnectionsN,
 		namespace, nodeName, podName,
 	)
+	for name, sum := range c.dataWaitSumByName {
+		if cnt := c.dataWaitCountByName[name]; cnt > 0 {
+			ch <- prometheus.MustNewConstMetric(
+				c.dataWaitSeconds,
+				prometheus.GaugeValue,
+				sum/cnt,
+				name, namespace, nodeName, podName,
+			)
+		}
+	}
 
 	for key, value := range c.proxyErrorsByKey {
 		clientName, reason, ok := strings.Cut(key, ":")

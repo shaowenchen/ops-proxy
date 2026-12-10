@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ops-proxy/pkg/logging"
 	"github.com/ops-proxy/pkg/routing"
 	"gopkg.in/yaml.v3"
 )
@@ -158,6 +159,30 @@ func (c *Config) GetHeartbeatInterval() time.Duration {
 	return time.Duration(c.Peer.HeartbeatInterval) * time.Second
 }
 
+// getenvPositiveSeconds reads a duration-like env var in seconds.
+//
+// Values that are not positive are rejected rather than applied: intervals of
+// zero or less reach time.NewTicker, time.After and time.Sleep, each of which
+// panics on a non-positive duration - so a mistyped PEER_HEARTBEAT_INTERVAL_SECONDS=0
+// would crash the peer at runtime instead of being caught here. Unparseable
+// values are likewise ignored (the built-in default stands).
+func getenvPositiveSeconds(name string) (int, bool) {
+	val := os.Getenv(name)
+	if val == "" {
+		return 0, false
+	}
+	i, err := strconv.Atoi(strings.TrimSpace(val))
+	if err != nil {
+		logging.Logf("Warning: ignoring invalid %s=%q (not an integer)", name, val)
+		return 0, false
+	}
+	if i <= 0 {
+		logging.Logf("Warning: ignoring invalid %s=%q (must be > 0)", name, val)
+		return 0, false
+	}
+	return i, true
+}
+
 // ApplyEnvOverrides applies environment variable overrides
 func (c *Config) ApplyEnvOverrides() {
 	// Peer listening config (bind address, defaults to :6443)
@@ -229,14 +254,10 @@ func (c *Config) ApplyEnvOverrides() {
 			c.Peer.ServiceAddr = val
 		}
 	}
-	if val := os.Getenv("PEER_RECONNECT_INTERVAL_SECONDS"); val != "" {
-		if i, err := strconv.Atoi(val); err == nil {
-			c.Peer.ReconnectInterval = i
-		}
-	} else if val := os.Getenv("CLIENT_RECONNECT_INTERVAL_SECONDS"); val != "" {
-		if i, err := strconv.Atoi(val); err == nil {
-			c.Peer.ReconnectInterval = i
-		}
+	if i, ok := getenvPositiveSeconds("PEER_RECONNECT_INTERVAL_SECONDS"); ok {
+		c.Peer.ReconnectInterval = i
+	} else if i, ok := getenvPositiveSeconds("CLIENT_RECONNECT_INTERVAL_SECONDS"); ok {
+		c.Peer.ReconnectInterval = i
 	}
 	if val := os.Getenv("PEER_MAX_RECONNECT"); val != "" {
 		if i, err := strconv.Atoi(val); err == nil {
@@ -247,14 +268,10 @@ func (c *Config) ApplyEnvOverrides() {
 			c.Peer.MaxReconnect = i
 		}
 	}
-	if val := os.Getenv("PEER_HEARTBEAT_INTERVAL_SECONDS"); val != "" {
-		if i, err := strconv.Atoi(val); err == nil {
-			c.Peer.HeartbeatInterval = i
-		}
-	} else if val := os.Getenv("CLIENT_HEARTBEAT_INTERVAL_SECONDS"); val != "" {
-		if i, err := strconv.Atoi(val); err == nil {
-			c.Peer.HeartbeatInterval = i
-		}
+	if i, ok := getenvPositiveSeconds("PEER_HEARTBEAT_INTERVAL_SECONDS"); ok {
+		c.Peer.HeartbeatInterval = i
+	} else if i, ok := getenvPositiveSeconds("CLIENT_HEARTBEAT_INTERVAL_SECONDS"); ok {
+		c.Peer.HeartbeatInterval = i
 	}
 
 	// Log config
@@ -266,14 +283,10 @@ func (c *Config) ApplyEnvOverrides() {
 	}
 
 	// Proxy config
-	if val := os.Getenv("PROXY_DIAL_TIMEOUT_SECONDS"); val != "" {
-		if i, err := strconv.Atoi(val); err == nil {
-			c.Proxy.DialTimeout = i
-		}
+	if i, ok := getenvPositiveSeconds("PROXY_DIAL_TIMEOUT_SECONDS"); ok {
+		c.Proxy.DialTimeout = i
 	}
-	if val := os.Getenv("PROXY_READ_TIMEOUT_SECONDS"); val != "" {
-		if i, err := strconv.Atoi(val); err == nil {
-			c.Proxy.ReadTimeout = i
-		}
+	if i, ok := getenvPositiveSeconds("PROXY_READ_TIMEOUT_SECONDS"); ok {
+		c.Proxy.ReadTimeout = i
 	}
 }

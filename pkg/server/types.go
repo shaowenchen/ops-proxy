@@ -13,6 +13,19 @@ import (
 
 // ProxyServer proxy server
 type ProxyServer struct {
+	// mu guards clients, services and peerServices.
+	//
+	// Go maps abort the whole process ("fatal error: concurrent map read and
+	// map write") when read and written concurrently, and that abort cannot be
+	// recovered. Every connection is handled in its own goroutine, so these
+	// three maps are touched from many goroutines at once: every access must
+	// hold mu. Read-only paths take RLock; mutating paths take Lock.
+	//
+	// mu is NOT reentrant. A method that already holds it must not call another
+	// method that acquires it again - use an unexported, lock-free helper for
+	// the inner logic instead (see servicesTableLinesLocked).
+	mu sync.RWMutex
+
 	clients   map[string]*types.ClientInfo
 	services  map[string]*types.ClientInfo
 	registry  *prometheus.Registry
@@ -20,6 +33,7 @@ type ProxyServer struct {
 
 	// peerServices stores services from remote peers
 	// Key: peer IP address, Value: PeerServices struct
+	// Guarded by mu.
 	peerServices map[string]*types.PeerServices
 
 	// pendingData is used to pair a proxy request with the next DATA connection from client.

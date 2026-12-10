@@ -29,6 +29,14 @@ func (s *ProxyServer) RegisterClientByNameWithPeerID(name, ip, backendAddr strin
 
 // RegisterClientByNameWithPeerInfo registers a client with peer ID and peer address
 func (s *ProxyServer) RegisterClientByNameWithPeerInfo(name, ip, backendAddr string, conn net.Conn, peerID, peerAddr string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.registerClientLocked(name, ip, backendAddr, conn, peerID, peerAddr)
+}
+
+// registerClientLocked is the lock-free implementation of RegisterClientByNameWithPeerInfo.
+// Callers must hold s.mu for writing.
+func (s *ProxyServer) registerClientLocked(name, ip, backendAddr string, conn net.Conn, peerID, peerAddr string) {
 	// If conn is nil but IP is not "local", try to find existing connection from that IP
 	// This handles SYNC case where services are registered without a direct connection
 	if conn == nil && ip != "local" && ip != "" {
@@ -43,7 +51,7 @@ func (s *ProxyServer) RegisterClientByNameWithPeerInfo(name, ip, backendAddr str
 
 	// Reuse a shared mutex for the same underlying connection.
 	// One client pod may register multiple names on the same conn, and we must serialize
-	// FORWARD/READY/data over that single stream.
+	// FORWARD/OK/SYNC writes over that single stream.
 	var connMu *sync.Mutex
 	if conn != nil {
 		for _, existing := range s.clients {
@@ -203,6 +211,8 @@ func (s *ProxyServer) RegisterClientByNameWithPeerInfo(name, ip, backendAddr str
 
 // UnregisterClientByName unregisters a client by name
 func (s *ProxyServer) UnregisterClientByName(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	if client, exists := s.clients[name]; exists {
 		// Note: don't close connection, as other names might be using the same connection
@@ -222,11 +232,29 @@ func (s *ProxyServer) UnregisterClientByName(name string) {
 	}
 }
 
+// getConnMu returns the shared write mutex associated with a peer control connection.
+func (s *ProxyServer) getConnMu(conn net.Conn) *sync.Mutex {
+	if conn == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, existing := range s.clients {
+		if existing != nil && existing.Conn == conn && existing.ConnMu != nil {
+			return existing.ConnMu
+		}
+	}
+	return nil
+}
+
 // GetClient gets client information by name
 // name is the name used during registration, used for routing
 // For local services (IP="local"), returns even if Connected=false (no connection needed)
 // For remote services, only returns if Connected=true (need active connection)
 func (s *ProxyServer) GetClient(name string) *types.ClientInfo {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
 	candidates := make([]*types.ClientInfo, 0)
 	for _, client := range s.services {
 		if client == nil {
@@ -262,6 +290,9 @@ func (s *ProxyServer) GetClientByPeerID(peerID string) *types.ClientInfo {
 	if peerID == "" {
 		return nil
 	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 
 	logging.Logf("[GetClientByPeerID] searching for peer_id=%q services_count=%d", peerID, len(s.services))
 
@@ -327,6 +358,8 @@ func (s *ProxyServer) GetClientByPeerID(peerID string) *types.ClientInfo {
 // GetClients gets all clients (for metrics collection)
 // The returned map key is the registered name
 func (s *ProxyServer) GetClients() map[string]*types.ClientInfo {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 
 	result := make(map[string]*types.ClientInfo)
 	for name, client := range s.clients {
@@ -338,6 +371,8 @@ func (s *ProxyServer) GetClients() map[string]*types.ClientInfo {
 
 // IsClientConnected checks if a client is connected
 func (s *ProxyServer) IsClientConnected(name string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 
 	for _, client := range s.services {
 		if client != nil && client.Name == name && client.Connected {
@@ -349,6 +384,8 @@ func (s *ProxyServer) IsClientConnected(name string) bool {
 
 // UnregisterClientsByConn removes all registered names bound to the given connection.
 func (s *ProxyServer) UnregisterClientsByConn(conn net.Conn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	for name, client := range s.clients {
 		if client != nil && client.Conn == conn {
@@ -370,6 +407,15 @@ func (s *ProxyServer) UnregisterClientsByConn(conn net.Conn) {
 // servicesTableLines returns a stable table snapshot of current services map on this peer.
 // Prints the full map structure with all entries.
 func (s *ProxyServer) servicesTableLines() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.servicesTableLinesLocked()
+}
+
+// servicesTableLinesLocked is the lock-free implementation of servicesTableLines.
+// Callers must hold s.mu (read or write). Kept separate so the logServicesTable
+// wrappers can call it without re-entering the non-reentrant RWMutex.
+func (s *ProxyServer) servicesTableLinesLocked() []string {
 	if len(s.services) == 0 {
 		return []string{"services=[]"}
 	}
@@ -425,7 +471,9 @@ func (s *ProxyServer) logServicesTable(cfg *config.Config) {
 	if cfg == nil || cfg.Log.Level != "debug" {
 		return
 	}
-	lines := s.servicesTableLines()
+	s.mu.RLock()
+	lines := s.servicesTableLinesLocked()
+	s.mu.RUnlock()
 	if len(lines) == 0 {
 		return
 	}
@@ -437,7 +485,9 @@ func (s *ProxyServer) logServicesTable(cfg *config.Config) {
 // LogServicesTable prints the full services list in route details format (public wrapper).
 // Always prints regardless of log level.
 func (s *ProxyServer) LogServicesTable() {
-	lines := s.servicesTableLines()
+	s.mu.RLock()
+	lines := s.servicesTableLinesLocked()
+	s.mu.RUnlock()
 	if len(lines) == 0 {
 		return
 	}
@@ -448,6 +498,8 @@ func (s *ProxyServer) LogServicesTable() {
 
 // logPeerServicesMap prints the full peerServices map structure
 func (s *ProxyServer) logPeerServicesMap() {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 
 	peerID := logging.GetPeerID()
 
@@ -502,6 +554,8 @@ func serviceKey(name, source string) string {
 // servicesDebugSnapshot returns a stable snapshot of current services for routing logs.
 // Format: name@peer, sorted by name.
 func (s *ProxyServer) servicesDebugSnapshot() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 
 	if len(s.services) == 0 {
 		return "<empty>"
@@ -526,6 +580,9 @@ func (s *ProxyServer) servicesDebugSnapshot() string {
 // servicesByNameSnapshot returns service entries for a given name.
 // Format: peer_id=... backend=...
 func (s *ProxyServer) servicesByNameSnapshot(name string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
 	if strings.TrimSpace(name) == "" || len(s.services) == 0 {
 		return "<empty>"
 	}
@@ -593,6 +650,8 @@ func (s *ProxyServer) GetAllServicesExcept(excludeIP string) []struct {
 	Name    string
 	Backend string
 } {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 
 	result := make([]struct {
 		Name    string

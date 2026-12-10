@@ -54,10 +54,14 @@ func RunPeerLink(addr string, cfg *config.Config, handler func(LinkInfo) error) 
 			logging.Logf("Connection to %s closed: %v", addr, err)
 		}
 
-		if maxReconnect > 0 && reconnectCount >= maxReconnect {
+		// Count this disconnect as a reconnect attempt. The previous reset of
+		// reconnectCount on a successful dial happens *before* handler runs, so
+		// checking the limit here without re-incrementing would always compare 0
+		// against maxReconnect and never fire.
+		reconnectCount++
+		if maxReconnect > 0 && reconnectCount > maxReconnect {
 			return err
 		}
-		reconnectCount++
 		logging.Logf("Reconnecting to %s in %v (attempt %d)...", addr, reconnectInterval, reconnectCount)
 		time.Sleep(reconnectInterval)
 	}

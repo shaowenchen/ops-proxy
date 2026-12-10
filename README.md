@@ -21,10 +21,9 @@ Ops Proxy 采用对等（Peer-to-Peer）架构，所有节点都是对等的 pee
 - 通过 domain 自动路由到对应 peer 的服务，实现全网组网
 
 **详细设计文档**：请参考 [design/](./design/) 目录：
-- [架构设计](./design/architecture.md) - 系统架构、核心概念和使用场景
 - [通信机制](./design/communication.md) - Peer 之间的详细通信流程
 - [协议设计](./design/protocol.md) - 通信协议格式和命令说明
-- [数据结构](./design/data-structures.md) - 内部数据结构和存储机制
+- [数据结构](./design/structures.md) - 内部数据结构和存储机制
 
 ## 配置
 
@@ -41,10 +40,11 @@ Ops Proxy 采用对等（Peer-to-Peer）架构，所有节点都是对等的 pee
 peer:
   # Listening configuration
   bind_addr: ":6443"                    # Address to listen for peer connections and proxy requests
+  local_peer_addr: ""                   # Address advertised to other peers for DATA dial-back (optional; default: POD_IP:port, else hostname resolved, else bind_addr)
   listen_address: ":9090"               # Metrics listener address
   telemetry_path: "/metrics"            # Metrics path
-  connection_timeout: 5                 # Timeout waiting for peer DATA connection after FORWARD (seconds)
-  registration_read_timeout: 180        # Registration connection read timeout (seconds)
+  connection_timeout: 30                # Timeout waiting for peer DATA connection after FORWARD (seconds)
+  registration_read_timeout: 30         # Registration connection read timeout (seconds)
   
   # Connection configuration
   remote_peer_addr: ""                  # Comma-separated list of remote peer addresses to connect to (e.g., "peer1:6443,peer2:6443")
@@ -52,8 +52,12 @@ peer:
   peer_name: ""                         # Peer name identifier (optional, defaults to POD_NAME or HOSTNAME)
   reconnect_interval: 5                 # Reconnect interval (seconds)
   max_reconnect: 0                      # Max reconnect attempts (0 means infinite)
-  heartbeat_interval: 30                # Heartbeat interval (seconds) - peer re-registers periodically to keep connection alive
+  heartbeat_interval: 10                # Heartbeat interval (seconds) - peer re-registers periodically to keep connection alive
 ```
+
+> **注意**：上表是代码内建默认值（`config.SetDefaults()`）。仓库自带的 `config.yaml` 把
+> `connection_timeout` 显式设为 `30`、`registration_read_timeout` 显式设为 `180`、`heartbeat_interval` 显式设为 `10`。
+> 若挂载该配置文件，注册连接读取超时为 180 秒而非 30 秒。
 
 ### Log 配置
 
@@ -81,14 +85,19 @@ proxy:
 |---------|------|--------|
 | `SERVICE_ADDR` | 本地服务地址（逗号分隔，格式：`domain:port` 或 `name:host:port`，例如：`example-cluster.example.com:6443,example-app:example-app.default.svc.cluster.local:80`） | - |
 | `REMOTE_PEER_ADDR` | 要连接的其他 peer 地址（逗号分隔，格式：`peer:port`，例如：`peer-b:6443,peer-c:6443`） | - |
+| `LOCAL_PEER_ADDR` | 向其他 peer 通告的本机可回连地址，用于 DATA 通道拨回（可选。默认依次取 `POD_IP:port` → 主机名解析 → `bind_addr`） | - |
+| `PEER_ID` | 本节点 ID（可选，默认依次取 `POD_NAME`、`HOSTNAME`） | - |
 | `PEER_NAME` | 本节点名称（可选，默认使用 POD_NAME 或 HOSTNAME） | - |
 | `PEER_RECONNECT_INTERVAL_SECONDS` | 重连间隔（秒） | `5` |
 | `PEER_MAX_RECONNECT` | 最大重连次数（0 表示无限重试） | `0` |
-| `PEER_HEARTBEAT_INTERVAL_SECONDS` | 心跳周期（秒） | `30` |
+| `PEER_HEARTBEAT_INTERVAL_SECONDS` | 心跳周期（秒） | `10` |
 | `PEER_LISTEN_ADDRESS` | Metrics 监听地址 | `:9090` |
 | `PEER_TELEMETRY_PATH` | Metrics 路径 | `/metrics` |
-| `PEER_CONNECTION_TIMEOUT_SECONDS` | 连接超时（秒） | `5` |
-| `PEER_REGISTRATION_READ_TIMEOUT_SECONDS` | 注册连接读取超时（秒） | `180` |
+| `PEER_CONNECTION_TIMEOUT_SECONDS` | 连接超时（秒） | `30` |
+| `PEER_REGISTRATION_READ_TIMEOUT_SECONDS` | 注册连接读取超时（秒） | `30` |
+
+> 上表"默认值"列为代码内建默认值（`config.SetDefaults()`）。仓库自带 `config.yaml` 显式覆盖了
+> `connection_timeout=30`、`registration_read_timeout=180`、`heartbeat_interval=10`；挂载该配置时注册读取超时为 180 秒。
 
 **说明**：
 - 每个 peer 默认监听 `:6443` 端口接收其他 peer 的连接和代理请求（可通过 `PEER_BIND_ADDR` 或 `SERVER_BIND_ADDR` 环境变量覆盖）

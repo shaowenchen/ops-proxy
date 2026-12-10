@@ -367,18 +367,23 @@
         "id": 16,
         "gridPos": {"h": 8, "w": 12, "x": 0, "y": 96},
         "type": "graph",
-        "title": "FORWARD commands rate (tunnel egress)",
-        "description": "Listening peer sends FORWARD to remote peer per proxied connection.",
+        "title": "FORWARD vs DATA Matched Rate (tunnel egress)",
+        "description": "Listening peer sends FORWARD and matches returning DATA connections.",
         "datasource": "$datasource",
         "targets": [
           {
             "expr": "sum by (client_name, pod) (rate(ops_proxy_forward_commands_total{cluster=~\"$cluster\", namespace=~\"$namespace\", client_name=~\"$name\", pod=~\"$pod\"}[5m]))",
-            "legendFormat": "{{client_name}} - {{pod}}",
+            "legendFormat": "FORWARD - {{client_name}} - {{pod}}",
             "refId": "A"
+          },
+          {
+            "expr": "sum by (client_name, pod) (rate(ops_proxy_data_connections_matched_total{cluster=~\"$cluster\", namespace=~\"$namespace\", client_name=~\"$name\", pod=~\"$pod\"}[5m]))",
+            "legendFormat": "DATA matched - {{client_name}} - {{pod}}",
+            "refId": "B"
           }
         ],
         "yaxes": [
-          {"format": "short", "label": "FORWARD/s"},
+          {"format": "short", "label": "Ops/s"},
           {"format": "short"}
         ]
       },
@@ -386,23 +391,139 @@
         "id": 17,
         "gridPos": {"h": 8, "w": 12, "x": 12, "y": 96},
         "type": "graph",
-        "title": "Client FORWARD handler rate",
+        "title": "Client FORWARD Handler Rate & Active",
         "description": "Outbound peer handles FORWARD from remote (dials backend + DATA channel).",
         "datasource": "$datasource",
         "targets": [
           {
             "expr": "sum by (client_name, pod) (rate(ops_proxy_client_forwards_total{cluster=~\"$cluster\", namespace=~\"$namespace\", client_name=~\"$name\", pod=~\"$pod\"}[5m]))",
-            "legendFormat": "{{client_name}} - {{pod}}",
+            "legendFormat": "total - {{client_name}} - {{pod}}",
             "refId": "A"
           },
           {
             "expr": "sum by (client_name, reason, pod) (rate(ops_proxy_client_forwards_failed_total{cluster=~\"$cluster\", namespace=~\"$namespace\", client_name=~\"$name\", pod=~\"$pod\"}[5m]))",
-            "legendFormat": "{{reason}} - {{client_name}} - {{pod}}",
+            "legendFormat": "failed:{{reason}} - {{client_name}} - {{pod}}",
+            "refId": "B"
+          },
+          {
+            "expr": "sum by (client_name, pod) (ops_proxy_client_active_forwards{cluster=~\"$cluster\", namespace=~\"$namespace\", client_name=~\"$name\", pod=~\"$pod\"})",
+            "legendFormat": "active - {{client_name}} - {{pod}}",
+            "refId": "C"
+          }
+        ],
+        "yaxes": [
+          {"format": "short", "label": "Events/s or Active"},
+          {"format": "short"}
+        ]
+      },
+      {
+        "id": 18,
+        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 104},
+        "type": "graph",
+        "title": "Service Connection Status (client_up & client_peer_connected)",
+        "description": "Per-service registration status on listening peer and outbound control link status on remote peer.",
+        "datasource": "$datasource",
+        "targets": [
+          {
+            "expr": "ops_proxy_client_up{cluster=~\"$cluster\", namespace=~\"$namespace\", client_name=~\"$name\", pod=~\"$pod\"}",
+            "legendFormat": "svc_up:{{client_name}} - {{pod}}",
+            "refId": "A"
+          },
+          {
+            "expr": "ops_proxy_client_peer_connected{cluster=~\"$cluster\", namespace=~\"$namespace\", pod=~\"$pod\"}",
+            "legendFormat": "peer_link:{{remote_peer}} - {{pod}}",
             "refId": "B"
           }
         ],
         "yaxes": [
+          {"format": "short", "label": "Up (0/1)", "min": 0, "max": 1},
+          {"format": "short"}
+        ]
+      },
+      {
+        "id": 19,
+        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 104},
+        "type": "graph",
+        "title": "Peer Disconnects & Outbound Reconnects",
+        "description": "Server-side unregistrations and client-side control link reconnects/heartbeats.",
+        "datasource": "$datasource",
+        "targets": [
+          {
+            "expr": "sum by (client_name, pod) (rate(ops_proxy_client_disconnects_total{cluster=~\"$cluster\", namespace=~\"$namespace\", client_name=~\"$name\", pod=~\"$pod\"}[5m]))",
+            "legendFormat": "svc_disconnect - {{client_name}} - {{pod}}",
+            "refId": "A"
+          },
+          {
+            "expr": "sum by (remote_peer, reason, pod) (rate(ops_proxy_client_peer_reconnects_total{cluster=~\"$cluster\", namespace=~\"$namespace\", pod=~\"$pod\"}[5m]))",
+            "legendFormat": "reconnect:{{reason}} - {{remote_peer}} - {{pod}}",
+            "refId": "B"
+          },
+          {
+            "expr": "sum by (remote_peer, pod) (rate(ops_proxy_client_peer_heartbeats_total{cluster=~\"$cluster\", namespace=~\"$namespace\", pod=~\"$pod\"}[5m]))",
+            "legendFormat": "heartbeat - {{remote_peer}} - {{pod}}",
+            "refId": "C"
+          }
+        ],
+        "yaxes": [
           {"format": "short", "label": "Events/s"},
+          {"format": "short"}
+        ]
+      },
+      {
+        "id": 20,
+        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 112},
+        "type": "graph",
+        "title": "Tunnel Dial & DATA Wait Latency",
+        "description": "DATA wait time on listening peer plus backend/DATA dial latency on outbound peer.",
+        "datasource": "$datasource",
+        "targets": [
+          {
+            "expr": "ops_proxy_data_wait_seconds{cluster=~\"$cluster\", namespace=~\"$namespace\", client_name=~\"$name\", pod=~\"$pod\"}",
+            "legendFormat": "data_wait - {{client_name}} - {{pod}}",
+            "refId": "A"
+          },
+          {
+            "expr": "ops_proxy_client_backend_dial_seconds{cluster=~\"$cluster\", namespace=~\"$namespace\", client_name=~\"$name\", pod=~\"$pod\"}",
+            "legendFormat": "backend_dial - {{client_name}} - {{pod}}",
+            "refId": "B"
+          },
+          {
+            "expr": "ops_proxy_client_data_dial_seconds{cluster=~\"$cluster\", namespace=~\"$namespace\", client_name=~\"$name\", pod=~\"$pod\"}",
+            "legendFormat": "data_dial - {{client_name}} - {{pod}}",
+            "refId": "C"
+          },
+          {
+            "expr": "ops_proxy_client_forward_duration_seconds{cluster=~\"$cluster\", namespace=~\"$namespace\", client_name=~\"$name\", pod=~\"$pod\"}",
+            "legendFormat": "client_forward - {{client_name}} - {{pod}}",
+            "refId": "D"
+          }
+        ],
+        "yaxes": [
+          {"format": "s", "label": "Duration"},
+          {"format": "short"}
+        ]
+      },
+      {
+        "id": 21,
+        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 112},
+        "type": "graph",
+        "title": "Client Forward Bytes (TX/RX)",
+        "description": "Traffic bridged by outbound peer between local backend and DATA channel.",
+        "datasource": "$datasource",
+        "targets": [
+          {
+            "expr": "rate(ops_proxy_client_forward_bytes_tx_total{cluster=~\"$cluster\", namespace=~\"$namespace\", client_name=~\"$name\", pod=~\"$pod\"}[5m])",
+            "legendFormat": "TX (backend->peer) - {{client_name}} - {{pod}}",
+            "refId": "A"
+          },
+          {
+            "expr": "rate(ops_proxy_client_forward_bytes_rx_total{cluster=~\"$cluster\", namespace=~\"$namespace\", client_name=~\"$name\", pod=~\"$pod\"}[5m])",
+            "legendFormat": "RX (peer->backend) - {{client_name}} - {{pod}}",
+            "refId": "B"
+          }
+        ],
+        "yaxes": [
+          {"format": "Bps", "label": "Bytes/sec"},
           {"format": "short"}
         ]
       }

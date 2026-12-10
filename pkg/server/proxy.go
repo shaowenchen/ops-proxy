@@ -15,6 +15,7 @@ import (
 
 	"github.com/ops-proxy/pkg/config"
 	"github.com/ops-proxy/pkg/logging"
+	"github.com/ops-proxy/pkg/metrics"
 	wire "github.com/ops-proxy/pkg/protocol"
 	"github.com/ops-proxy/pkg/proxy"
 	"github.com/ops-proxy/pkg/types"
@@ -44,6 +45,16 @@ func (s *ProxyServer) StartProxyListener(bindAddr string, cfg *config.Config) er
 }
 
 func (s *ProxyServer) handleUnifiedConnection(conn net.Conn, cfg *config.Config) {
+	// A panic while parsing attacker-controlled bytes must not take down the
+	// whole process: without this, one malformed connection kills the proxy and
+	// drops every peer. Confine the blast radius to this connection.
+	defer func() {
+		if r := recover(); r != nil {
+			logging.Logf("[error] recovered panic in connection handler: %v", r)
+			_ = conn.Close()
+		}
+	}()
+
 	remote := ""
 	if conn != nil && conn.RemoteAddr() != nil {
 		remote = conn.RemoteAddr().String()
@@ -180,12 +191,9 @@ func (s *ProxyServer) handleProxyConnectionFromInitial(conn net.Conn, cfg *confi
 		return host
 	}
 	extractSNI := func(data []byte) string {
-		sni := proxy.ExtractSNI(data)
-		if sni != "" {
-			if h, _, err := net.SplitHostPort(sni); err == nil {
-				sni = h
-			}
-		}
+		// NormalizeHost handles port stripping (including IPv6 literals) and the
+		// trailing-root-dot case, so SNI and Host resolve identically.
+		sni := proxy.NormalizeHost(proxy.ExtractSNI(data))
 		if cfg != nil && cfg.Log.Level == "debug" && sni != "" {
 			logging.Logf("[debug] extracted TLS SNI=%q from %s", sni, remote)
 		}
@@ -423,16 +431,15 @@ func (s *ProxyServer) handleProxyConnectionFromInitial(conn net.Conn, cfg *confi
 			logging.Logf("[debug] client not found (remote=%s name=%s protocol=%s)", remote, clientName, protocol)
 		}
 		if s.collector != nil {
-			s.collector.RecordProxyError(clientName, "no_client")
+			// Do not label with clientName: nothing matched, so it is an arbitrary
+			// attacker-supplied Host and would blow up the series count.
+			s.collector.RecordProxyError(metrics.UnregisteredServiceLabel, "no_client")
 		}
 		// No fallback - if service not found, return error
 		if client == nil {
 			logging.Logf("[tunnel] No client available for proxy")
 			if cfg != nil && cfg.Log.Level == "debug" {
 				logging.Logf("[debug] no client available (remote=%s protocol=%s)", remote, protocol)
-			}
-			if s.collector != nil {
-				s.collector.RecordProxyError(clientName, "no_client")
 			}
 			// Return error response for HTTP requests
 			if protocol == "http" || protocol == "http_connect" {
@@ -532,9 +539,16 @@ func (s *ProxyServer) handleProxyConnectionFromInitial(conn net.Conn, cfg *confi
 	}
 
 	// Verify connection is still valid by checking remote address
-	if client.Conn.RemoteAddr() == nil {
+	// Snapshot Conn/Connected under the lock: sibling goroutines mutate both
+	// (UnregisterClientsByConn, the failure paths below).
+	s.mu.RLock()
+	peerConnClosed := client.Conn == nil || client.Conn.RemoteAddr() == nil
+	s.mu.RUnlock()
+	if peerConnClosed {
 		logging.Logf("[tunnel] Remote client %s (peer_id=%s remote_peer_addr=%s) connection is closed - cannot forward", clientName, client.PeerID, client.IP)
+		s.mu.Lock()
 		client.Connected = false
+		s.mu.Unlock()
 		if cfg != nil && cfg.Log.Level == "debug" {
 			logging.Logf("[debug] remote client conn is closed (remote=%s name=%s peer_id=%s remote_peer_addr=%s)", remote, clientName, client.PeerID, client.IP)
 		}
@@ -775,15 +789,20 @@ func (s *ProxyServer) forwardOnce(srcReader io.Reader, srcConn net.Conn, name, p
 	// Send FORWARD command on control connection.
 	// Design doc format: "FORWARD:proxy_id:name:backend\n"
 	// Example: "FORWARD:proxy_id:test-cluster-a.example.com:80\n"
-	if client.ConnMu != nil {
-		client.ConnMu.Lock()
-		defer client.ConnMu.Unlock()
-	}
+	//
+	// ConnMu is shared by every service name riding this control connection, so it
+	// must be held only for the write itself. Holding it across the DATA wait below
+	// would serialize all concurrent requests to this peer for up to dataTimeout.
 
 	// Double-check connection is still valid before writing
-	if client.Conn == nil {
+	s.mu.RLock()
+	forwardConn := client.Conn
+	s.mu.RUnlock()
+	if forwardConn == nil {
 		logging.Logf("[tunnel] connection is nil before sending FORWARD name=%s peer_id=%s", name, client.PeerID)
+		s.mu.Lock()
 		client.Connected = false
+		s.mu.Unlock()
 		if s.collector != nil {
 			s.collector.RecordProxyError(name, "forward_conn_nil")
 		}
@@ -797,11 +816,13 @@ func (s *ProxyServer) forwardOnce(srcReader io.Reader, srcConn net.Conn, name, p
 	// This is a quick check, but the connection might still be closed
 	// We'll catch the actual error when writing
 	remoteAddr := ""
-	if client.Conn.RemoteAddr() != nil {
-		remoteAddr = client.Conn.RemoteAddr().String()
+	if forwardConn.RemoteAddr() != nil {
+		remoteAddr = forwardConn.RemoteAddr().String()
 	} else {
 		logging.Logf("[tunnel] connection remote address is nil (connection closed) name=%s peer_id=%s", name, client.PeerID)
+		s.mu.Lock()
 		client.Connected = false
+		s.mu.Unlock()
 		if s.collector != nil {
 			s.collector.RecordProxyError(name, "forward_conn_closed")
 		}
@@ -819,12 +840,21 @@ func (s *ProxyServer) forwardOnce(srcReader io.Reader, srcConn net.Conn, name, p
 	if cfg != nil && cfg.Log.Level == "debug" {
 		logging.Logf("[debug] FORWARD command (proxy_id=%s cmd=%q peer_remote=%s)", proxyID, strings.TrimSpace(cmd), remoteAddr)
 	}
-	_, err := client.Conn.Write([]byte(cmd))
+	// Serialize only the write itself; see the ConnMu note above.
+	_, err := func() (int, error) {
+		if client.ConnMu != nil {
+			client.ConnMu.Lock()
+			defer client.ConnMu.Unlock()
+		}
+		return forwardConn.Write([]byte(cmd))
+	}()
 	if err != nil {
 		logging.Logf("[tunnel] FORWARD send failed proxy_id=%s name=%s peer_id=%s err=%v", proxyID, name, client.PeerID, err)
+		s.mu.Lock()
 		client.Connected = false
+		s.mu.Unlock()
 		// Unregister all services from this connection to prevent further attempts
-		s.UnregisterClientsByConn(client.Conn)
+		s.UnregisterClientsByConn(forwardConn)
 		if s.collector != nil {
 			s.collector.RecordProxyError(name, "forward_write_error")
 		}
@@ -854,6 +884,7 @@ func (s *ProxyServer) forwardOnce(srcReader io.Reader, srcConn net.Conn, name, p
 	if cfg != nil && cfg.Log.Level == "debug" {
 		logging.Logf("[debug] waiting for DATA on control connection (proxy_id=%s name=%s timeout=%s)", proxyID, name, dataTimeout)
 	}
+	waitStart := time.Now()
 	select {
 	case dataConn = <-ch:
 		peer := ""
@@ -863,6 +894,7 @@ func (s *ProxyServer) forwardOnce(srcReader io.Reader, srcConn net.Conn, name, p
 		logging.Logf("[tunnel] DATA received on control connection name=%s proxy_id=%s data_peer=%s", name, proxyID, peer)
 		if s.collector != nil {
 			s.collector.RecordDataMatched(name)
+			s.collector.RecordDataWaitDuration(name, time.Since(waitStart))
 		}
 		if cfg != nil && cfg.Log.Level == "debug" {
 			logging.Logf("[debug] DATA received on control connection (remote=%s name=%s proxy_id=%s data_peer=%s)", remote, name, proxyID, peer)
@@ -882,8 +914,9 @@ func (s *ProxyServer) forwardOnce(srcReader io.Reader, srcConn net.Conn, name, p
 		}
 		return
 	}
-	// Don't close the control connection - it's still used for other commands
-	// defer dataConn.Close() // REMOVED - don't close control connection
+	// Dedicated per-request DATA channel: close dataConn on exit so the remote
+	// peer's io.Copy sees EOF and tears down instead of leaking a goroutine/fd.
+	defer dataConn.Close()
 
 	logging.Logf("[tunnel] bridge start name=%s proxy_id=%s", name, proxyID)
 	if cfg != nil && cfg.Log.Level == "debug" {
@@ -899,8 +932,9 @@ func (s *ProxyServer) forwardOnce(srcReader io.Reader, srcConn net.Conn, name, p
 		if cfg != nil && cfg.Log.Level == "debug" {
 			logging.Logf("[debug] client->peer done (proxy_id=%s bytes=%d err=%v)", proxyID, n, err)
 		}
-		// Don't close control connection write side - it's still used for other commands
-		// Only signal EOF by not writing more data
+		if tcpConn, ok := dataConn.(*net.TCPConn); ok {
+			_ = tcpConn.CloseWrite()
+		}
 		errCh <- err
 	}()
 	go func() {
@@ -911,7 +945,7 @@ func (s *ProxyServer) forwardOnce(srcReader io.Reader, srcConn net.Conn, name, p
 		}
 		// Close write side to signal EOF to client
 		if tcpConn, ok := srcConn.(*net.TCPConn); ok {
-			tcpConn.CloseWrite()
+			_ = tcpConn.CloseWrite()
 		}
 		errCh <- err
 	}()
@@ -991,6 +1025,9 @@ func generateProxyID() string {
 // clientsDebugSnapshot returns a stable snapshot of current clients on this server instance.
 // Format: name(up|down), sorted by name.
 func (s *ProxyServer) clientsDebugSnapshot() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
 	if len(s.clients) == 0 {
 		return "<empty>"
 	}
@@ -1010,6 +1047,9 @@ func (s *ProxyServer) clientsDebugSnapshot() string {
 // getDefaultClientName gets the default client name
 // Returns the first connected client's name
 func (s *ProxyServer) getDefaultClientName() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
 	// Return first connected client's name
 	for name, client := range s.clients {
 		if client.Connected {

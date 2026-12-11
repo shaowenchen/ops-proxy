@@ -426,6 +426,9 @@ func (s *ProxyServer) handleProxyConnectionFromInitial(conn net.Conn, cfg *confi
 	} else {
 		// Client not found - log this immediately for debugging
 		logging.Logf("[route] service not found name=%s (remote=%s protocol=%s)", clientName, remote, protocol)
+		// Dump the current registry so operators can tell apart "peer never
+		// registered", "name mismatch" and "registered under another peer".
+		logging.Logf("[route] registered services: %s", s.servicesDebugSnapshot())
 		logging.Logf("[tunnel] Client %s not found (remote=%s protocol=%s)", clientName, remote, protocol)
 		if cfg != nil && cfg.Log.Level == "debug" {
 			logging.Logf("[debug] client not found (remote=%s name=%s protocol=%s)", remote, clientName, protocol)

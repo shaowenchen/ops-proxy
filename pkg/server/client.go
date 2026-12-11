@@ -552,7 +552,7 @@ func serviceKey(name, source string) string {
 }
 
 // servicesDebugSnapshot returns a stable snapshot of current services for routing logs.
-// Format: name@peer, sorted by name.
+// Format: name@peer(up|down), sorted by name.
 func (s *ProxyServer) servicesDebugSnapshot() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -571,7 +571,11 @@ func (s *ProxyServer) servicesDebugSnapshot() string {
 		if peerIdentifier == "" {
 			peerIdentifier = c.IP
 		}
-		items = append(items, c.Name+"@"+peerIdentifier)
+		state := "down"
+		if c.Connected {
+			state = "up"
+		}
+		items = append(items, fmt.Sprintf("%s@%s(%s)", c.Name, peerIdentifier, state))
 	}
 	sort.Strings(items)
 	return strings.Join(items, ",")

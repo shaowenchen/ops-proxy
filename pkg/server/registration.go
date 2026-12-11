@@ -124,15 +124,32 @@ func (s *ProxyServer) HandleClientRegistration(conn net.Conn, cfg *config.Config
 	}
 
 	processRegister := func(message string) {
-		logging.Logf("[register] processing registration from %s", clientIP)
-		if cfg != nil && cfg.Log.Level == "debug" {
-			logging.Logf("[debug] register message=%q", message)
-		}
+		// Parse first so we can tag every log line for this registration with the
+		// peer that sent it: this lets operators filter one peer's full event
+		// stream with grep '\[peer=<id>\]'. Before the peer_id is known (invalid
+		// message), fall back to the source IP so the prefix position is stable.
 		regs, ok := protocol.ParseRegisterLine(message)
 		if !ok {
-			logging.Logf("[error] invalid registration message from %s: %q", clientIP, message)
+			logging.Logf("[register][peer=%s] invalid registration message: %q", clientIP, message)
 			_, _ = conn.Write([]byte("ERROR:Invalid registration\n"))
 			return
+		}
+
+		// Extract peer_id and peer_addr from first registration (all should have the same)
+		var peerID, peerAddr string
+		if len(regs) > 0 {
+			peerID = regs[0].PeerID
+			peerAddr = regs[0].PeerAddr
+		}
+		peerTag := peerID
+		if peerTag == "" {
+			peerTag = clientIP
+		}
+		prefix := "[register][peer=" + peerTag + "]"
+
+		logging.Logf("%s processing registration from %s", prefix, clientIP)
+		if cfg != nil && cfg.Log.Level == "debug" {
+			logging.Logf("%s [debug] register message=%q", prefix, message)
 		}
 
 		// Always log parsed registrations (not just in debug mode)
@@ -143,25 +160,17 @@ func (s *ProxyServer) HandleClientRegistration(conn net.Conn, cfg *config.Config
 			}
 			items = append(items, fmt.Sprintf("%s->%s", strings.TrimSpace(r.Name), strings.TrimSpace(r.Backend)))
 		}
-		logging.Logf("[register] parsed %d service(s) from %s: %s", len(items), clientIP, strings.Join(items, ","))
+		logging.Logf("%s parsed %d service(s) from %s: %s", prefix, len(items), clientIP, strings.Join(items, ","))
 
 		if cfg != nil && cfg.Log.Level == "debug" {
 			// Also log raw Registration structs
 			for i, r := range regs {
-				logging.Logf("[debug] registration[%d]: name=%q backend=%q peer_id=%q peer_addr=%q",
-					i, r.Name, r.Backend, r.PeerID, r.PeerAddr)
+				logging.Logf("%s [debug] registration[%d]: name=%q backend=%q peer_id=%q peer_addr=%q",
+					prefix, i, r.Name, r.Backend, r.PeerID, r.PeerAddr)
 			}
+			logging.Logf("%s [debug] extracted peer_id=%q peer_addr=%q", prefix, peerID, peerAddr)
 		}
 		registeredCount := 0
-		// Extract peer_id and peer_addr from first registration (all should have the same)
-		var peerID, peerAddr string
-		if len(regs) > 0 {
-			peerID = regs[0].PeerID
-			peerAddr = regs[0].PeerAddr
-		}
-		if cfg != nil && cfg.Log.Level == "debug" {
-			logging.Logf("[debug] extracted peer_id=%q peer_addr=%q", peerID, peerAddr)
-		}
 		for _, reg := range regs {
 			clientName := strings.TrimSpace(reg.Name)
 			backendAddr := strings.TrimSpace(reg.Backend)
@@ -170,28 +179,28 @@ func (s *ProxyServer) HandleClientRegistration(conn net.Conn, cfg *config.Config
 			}
 			// Design requirement: if backend is empty, don't register (no default value)
 			if backendAddr == "" {
-				logging.Logf("[register] skipping service %q from %s: empty backend", clientName, clientIP)
+				logging.Logf("%s skipping service %q from %s: empty backend", prefix, clientName, clientIP)
 				continue
 			}
 			// Normalize backend address (will return empty if invalid format)
 			originalBackend := backendAddr
 			backendAddr = routing.NormalizeBackendAddr(backendAddr, "localhost")
 			if backendAddr == "" {
-				logging.Logf("[error] skipping service %q from %s: invalid backend format %q", clientName, clientIP, originalBackend)
+				logging.Logf("%s [error] skipping service %q from %s: invalid backend format %q", prefix, clientName, clientIP, originalBackend)
 				continue
 			}
 			// Log if backend changed during normalization
 			if backendAddr != originalBackend && cfg != nil && cfg.Log.Level == "debug" {
-				logging.Logf("[debug] backend normalized: %q -> %q", originalBackend, backendAddr)
+				logging.Logf("%s [debug] backend normalized: %q -> %q", prefix, originalBackend, backendAddr)
 			}
 			if cfg != nil && cfg.Log.Level == "debug" {
-				logging.Logf("[debug] registering service name=%q backend=%q peer_id=%q peer_addr=%q", clientName, backendAddr, peerID, peerAddr)
+				logging.Logf("%s [debug] registering service name=%q backend=%q peer_id=%q peer_addr=%q", prefix, clientName, backendAddr, peerID, peerAddr)
 			}
 			s.RegisterClientByNameWithPeerInfo(clientName, clientIP, backendAddr, conn, peerID, peerAddr)
 			registeredCount++
 		}
 		if registeredCount > 0 {
-			logging.Logf("[register] success: registered %d service(s) from %s", registeredCount, clientIP)
+			logging.Logf("%s success: registered %d service(s) from %s", prefix, registeredCount, clientIP)
 			s.logServicesTable(cfg)
 
 			// Acquire the connection write mutex (shared with forwardOnce) so OK/SYNC
@@ -208,9 +217,9 @@ func (s *ProxyServer) HandleClientRegistration(conn net.Conn, cfg *config.Config
 			okMsg := fmt.Sprintf("OK:%d\n", registeredCount)
 			n, err := writeControl(okMsg)
 			if err != nil {
-				logging.Logf("[error] failed to send OK to %s: %v", clientIP, err)
+				logging.Logf("%s [error] failed to send OK to %s: %v", prefix, clientIP, err)
 			} else if cfg != nil && cfg.Log.Level == "debug" {
-				logging.Logf("[debug] sent OK:%d to %s (%d bytes)", registeredCount, clientIP, n)
+				logging.Logf("%s [debug] sent OK:%d to %s (%d bytes)", prefix, registeredCount, clientIP, n)
 			}
 
 			// Send our LOCAL service list to the newly registered peer (bidirectional sync)
@@ -220,25 +229,25 @@ func (s *ProxyServer) HandleClientRegistration(conn net.Conn, cfg *config.Config
 			allServices := s.GetAllServicesExcept(clientIP)
 			if len(allServices) > 0 {
 				regs := make([]protocol.Registration, 0, len(allServices))
-				peerID := logging.GetPeerID()
-				peerAddr := s.getPeerBindAddr(cfg)
+				localPeerID := logging.GetPeerID()
+				localPeerAddr := s.getPeerBindAddr(cfg)
 				for _, svc := range allServices {
 					regs = append(regs, protocol.Registration{
 						Name:    svc.Name,
 						Backend: svc.Backend,
 					})
 				}
-				syncMsg := protocol.FormatSyncWithPeerID(peerID, peerAddr, regs)
-				logging.Logf("[sync] sending %d local service(s) to %s", len(regs), clientIP)
+				syncMsg := protocol.FormatSyncWithPeerID(localPeerID, localPeerAddr, regs)
+				logging.Logf("[sync][peer=%s] sending %d local service(s) to %s", peerTag, len(regs), clientIP)
 				syncN, syncErr := writeControl(syncMsg)
 				if syncErr != nil {
-					logging.Logf("[error] failed to send SYNC to %s: %v", clientIP, syncErr)
+					logging.Logf("[sync][peer=%s] [error] failed to send SYNC to %s: %v", peerTag, clientIP, syncErr)
 				} else if cfg != nil && cfg.Log.Level == "debug" {
-					logging.Logf("[debug] sent SYNC to %s (%d bytes)", clientIP, syncN)
+					logging.Logf("[sync][peer=%s] [debug] sent SYNC to %s (%d bytes)", peerTag, clientIP, syncN)
 				}
 			}
 		} else {
-			logging.Logf("[error] registration failed from %s: no valid services", clientIP)
+			logging.Logf("%s [error] registration failed from %s: no valid services", prefix, clientIP)
 			connMu := s.getConnMu(conn)
 			if connMu != nil {
 				connMu.Lock()
@@ -354,26 +363,27 @@ func (s *ProxyServer) HandleClientRegistration(conn net.Conn, cfg *config.Config
 		// When Peer B sends FORWARD to Peer A, Peer A receives it here on the control connection
 		// Peer A should then connect to local backend and establish DATA connection back to Peer B
 		if strings.HasPrefix(line, protocol.CmdForward+":") {
-			logging.Logf("[forward] received FORWARD command from %s", clientIP)
+			// Identify the requesting peer (by connection) so all logs for this
+			// FORWARD can be filtered by its peer_id.
+			reqPeerID := s.findPeerIDByConn(conn)
+			if reqPeerID == "" {
+				reqPeerID = clientIP
+			}
+			fwdPrefix := "[forward][peer=" + reqPeerID + "]"
+			logging.Logf("%s received FORWARD command from %s", fwdPrefix, clientIP)
 			if cfg != nil && cfg.Log.Level == "debug" {
-				logging.Logf("[debug] FORWARD line=%q", strings.TrimSpace(line))
+				logging.Logf("%s [debug] FORWARD line=%q", fwdPrefix, strings.TrimSpace(line))
 			}
 			proxyID, name, backendAddr, ok := protocol.ParseForwardLine(line)
 			if ok {
-				logging.Logf("[forward] parsed proxy_id=%s name=%s backend=%s from %s", proxyID, name, backendAddr, clientIP)
+				logging.Logf("%s parsed proxy_id=%s name=%s backend=%s from %s", fwdPrefix, proxyID, name, backendAddr, clientIP)
 				if cfg != nil && cfg.Log.Level == "debug" {
-					logging.Logf("[debug] FORWARD parsed proxy_id=%s name=%s backend=%s", proxyID, name, backendAddr)
+					logging.Logf("%s [debug] FORWARD parsed proxy_id=%s name=%s backend=%s", fwdPrefix, proxyID, name, backendAddr)
 				}
 				// Check if this service is a local service first
 				// If it's local, we should forward directly to the backend
 				// and establish DATA connection back to the requesting peer
 				serviceClient := s.lookupServiceByName(name)
-
-				// Find the peer connection that sent FORWARD command
-				// The FORWARD command comes through the existing control connection (conn)
-				// We need to find the peer's connection info to establish DATA connection
-				// PeerAddr is not used to establish new connection, but to identify the peer
-				// DATA connection should be established through the existing connection mechanism
 
 				// Resolve the requester's dial-back address (the address its proxy listener
 				// is bound to). The FORWARD command arrives on the peer's *control* connection,
@@ -389,13 +399,13 @@ func (s *ProxyServer) HandleClientRegistration(conn net.Conn, cfg *config.Config
 					if conn != nil && conn.RemoteAddr() != nil {
 						sourcePeerAddr = conn.RemoteAddr().String()
 						if cfg != nil && cfg.Log.Level == "debug" {
-							logging.Logf("[debug] using control connection address as peer_addr=%s (peer did not advertise a PeerAddr)", sourcePeerAddr)
+							logging.Logf("%s [debug] using control connection address as peer_addr=%s (peer did not advertise a PeerAddr)", fwdPrefix, sourcePeerAddr)
 						}
 					}
 				}
 
 				if sourcePeerAddr == "" {
-					logging.Logf("[error] cannot determine peer address for FORWARD proxy_id=%s name=%s", proxyID, name)
+					logging.Logf("%s [error] cannot determine peer address for FORWARD proxy_id=%s name=%s", fwdPrefix, proxyID, name)
 					if s.collector != nil {
 						s.collector.RecordProxyError(name, "data_dial_error")
 					}
@@ -407,40 +417,27 @@ func (s *ProxyServer) HandleClientRegistration(conn net.Conn, cfg *config.Config
 				if serviceClient != nil && serviceClient.IP == "local" {
 					serviceType = "local"
 					if cfg != nil && cfg.Log.Level == "debug" {
-						logging.Logf("[debug] FORWARD for local service name=%s backend=%s", name, backendAddr)
+						logging.Logf("%s [debug] FORWARD for local service name=%s backend=%s", fwdPrefix, name, backendAddr)
 					}
 				}
 
-				logging.Logf("[forward] handling proxy_id=%s name=%s backend=%s from=%s type=%s", proxyID, name, backendAddr, sourcePeerAddr, serviceType)
+				logging.Logf("%s handling proxy_id=%s name=%s backend=%s from=%s type=%s", fwdPrefix, proxyID, name, backendAddr, sourcePeerAddr, serviceType)
 				if cfg != nil && cfg.Log.Level == "debug" {
-					logging.Logf("[debug] FORWARD details proxy_id=%s name=%s backend=%s from=%s type=%s", proxyID, name, backendAddr, sourcePeerAddr, serviceType)
-				}
-
-				// Validate sourcePeerAddr before calling handleForwardRequest
-				if sourcePeerAddr == "" {
-					logging.Logf("[error] peer address is empty, cannot handle FORWARD proxy_id=%s name=%s", proxyID, name)
-					if s.collector != nil {
-						s.collector.RecordProxyError(name, "data_dial_error")
-					}
-					continue // Skip this FORWARD request
+					logging.Logf("%s [debug] starting FORWARD handler proxy_id=%s name=%s peer_addr=%s", fwdPrefix, proxyID, name, sourcePeerAddr)
 				}
 
 				// Handle FORWARD request: connect to backend and establish DATA connection
 				// Run in goroutine to avoid blocking the control connection
-				// Pass the control connection so we can use it to find the peer's connection info
-				if cfg != nil && cfg.Log.Level == "debug" {
-					logging.Logf("[debug] starting FORWARD handler proxy_id=%s name=%s peer_addr=%s", proxyID, name, sourcePeerAddr)
-				}
 				go func() {
 					defer func() {
 						if r := recover(); r != nil {
-							logging.Logf("[error] panic in handleForwardRequest proxy_id=%s name=%s err=%v", proxyID, name, r)
+							logging.Logf("%s [error] panic in handleForwardRequest proxy_id=%s name=%s err=%v", fwdPrefix, proxyID, name, r)
 						}
 					}()
-					s.handleForwardRequestWithConn(conn, sourcePeerAddr, proxyID, name, backendAddr, cfg)
+					s.handleForwardRequestWithConn(conn, sourcePeerAddr, proxyID, name, backendAddr, reqPeerID, cfg)
 				}()
 			} else {
-				logging.Logf("[error] invalid FORWARD message from %s: %q", clientIP, line)
+				logging.Logf("%s [error] invalid FORWARD message from %s: %q", fwdPrefix, clientIP, line)
 			}
 		} else if strings.HasPrefix(line, protocol.CmdSync+":") {
 			// Check if it's a SYNC command (service list from peer)
@@ -449,7 +446,11 @@ func (s *ProxyServer) HandleClientRegistration(conn net.Conn, cfg *config.Config
 				// Pass the connection that sent the SYNC message
 				s.processSync(clientIP, regs, conn, cfg)
 			} else {
-				logging.Logf("[error] invalid SYNC message from %s: %q", clientIP, line)
+				syncPeerTag := s.findPeerIDByConn(conn)
+				if syncPeerTag == "" {
+					syncPeerTag = clientIP
+				}
+				logging.Logf("[sync][peer=%s] [error] invalid SYNC message from %s: %q", syncPeerTag, clientIP, line)
 			}
 		} else {
 			// Regular REGISTER command
@@ -534,15 +535,20 @@ func (s *ProxyServer) processSync(peerIP string, regs []protocol.Registration, c
 	if len(regs) > 0 {
 		syncPeerID = regs[0].PeerID
 		if syncPeerID == "" {
-			logging.Logf("[sync] warning: peer_id is empty from %s, using IP as fallback", peerIP)
+			logging.Logf("[sync][peer=%s] warning: peer_id is empty from %s, using IP as fallback", peerIP, peerIP)
 		}
 	} else {
-		logging.Logf("[sync] warning: no registrations in SYNC from %s, cannot extract peer_id", peerIP)
+		logging.Logf("[sync][peer=%s] warning: no registrations in SYNC from %s, cannot extract peer_id", peerIP, peerIP)
 	}
 
-	logging.Logf("[sync] processing SYNC from %s peer_id=%s count=%d", peerIP, syncPeerID, len(regs))
+	syncPeerTag := syncPeerID
+	if syncPeerTag == "" {
+		syncPeerTag = peerIP
+	}
+	syncPrefix := "[sync][peer=" + syncPeerTag + "]"
+	logging.Logf("%s processing SYNC from %s count=%d", syncPrefix, peerIP, len(regs))
 	if cfg != nil && cfg.Log.Level == "debug" {
-		logging.Logf("[debug] SYNC conn=%v conn_info=%s", conn != nil, connInfo)
+		logging.Logf("%s [debug] SYNC conn=%v conn_info=%s", syncPrefix, conn != nil, connInfo)
 	}
 
 	// Use the connection that sent the SYNC message
@@ -585,7 +591,7 @@ func (s *ProxyServer) processSync(peerIP string, regs []protocol.Registration, c
 	}
 
 	if peerConn == nil {
-		logging.Logf("[error] no connection available for SYNC from %s peer_id=%s, services will be registered but cannot be forwarded", peerIP, syncPeerID)
+		logging.Logf("%s [error] no connection available for SYNC from %s, services will be registered but cannot be forwarded", syncPrefix, peerIP)
 		if cfg != nil && cfg.Log.Level == "debug" {
 			logging.Logf("[debug] conn parameter was %v, peerIP=%s", conn != nil, peerIP)
 		}
@@ -697,25 +703,56 @@ func (s *ProxyServer) processSync(peerIP string, regs []protocol.Registration, c
 	}
 	s.mu.Unlock()
 
-	logging.Logf("[sync] updated %d service(s) from %s", syncCount, peerIP)
+	logging.Logf("%s updated %d service(s) from %s", syncPrefix, syncCount, peerIP)
 
 	// Step 3: Print full peerServices map structure
 	// Design doc requirement: print complete peerServices map structure
 	s.logPeerServicesMap()
 }
 
+// findPeerIDByConn finds the peer_id of the peer that owns this control connection.
+// Returns empty string if the connection is not associated with any registered peer.
+func (s *ProxyServer) findPeerIDByConn(conn net.Conn) string {
+	if conn == nil {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	// Prefer peerServices: it holds the advertised peer_id for the connection.
+	for _, peerSvc := range s.peerServices {
+		if peerSvc != nil && peerSvc.Conn == conn && peerSvc.PeerID != "" {
+			return peerSvc.PeerID
+		}
+	}
+	// Fall back to any service registered on this connection.
+	for _, client := range s.services {
+		if client != nil && client.Conn == conn {
+			if client.PeerID != "" {
+				return client.PeerID
+			}
+		}
+	}
+	return ""
+}
+
 // handleForwardRequestWithConn handles a FORWARD from a remote peer: dial local backend,
 // then open a dedicated DATA TCP connection to the requesting peer's advertised bind
 // address (REGISTER/SYNC peer_addr) and bridge. This matches forwardOnce on the initiator,
 // which waits for DATA:proxy_id on a new connection to its listener — not on the control line.
-func (s *ProxyServer) handleForwardRequestWithConn(controlConn net.Conn, requesterPeerAddr, proxyID, name, backendAddr string, cfg *config.Config) {
-	logging.Logf("[forward] handling proxy_id=%s name=%s backend=%s data_peer=%s", proxyID, name, backendAddr, requesterPeerAddr)
+// reqPeerID is the requesting peer's ID, used only to tag log lines.
+func (s *ProxyServer) handleForwardRequestWithConn(controlConn net.Conn, requesterPeerAddr, proxyID, name, backendAddr, reqPeerID string, cfg *config.Config) {
+	if reqPeerID == "" {
+		reqPeerID = "-"
+	}
+	prefix := "[forward][peer=" + reqPeerID + "]"
+	logging.Logf("%s handling proxy_id=%s name=%s backend=%s data_peer=%s", prefix, proxyID, name, backendAddr, requesterPeerAddr)
 	if cfg != nil && cfg.Log.Level == "debug" {
 		controlRemote := ""
 		if controlConn != nil && controlConn.RemoteAddr() != nil {
 			controlRemote = controlConn.RemoteAddr().String()
 		}
-		logging.Logf("[debug] FORWARD request control_remote=%s data_dial=%s", controlRemote, requesterPeerAddr)
+		logging.Logf("%s [debug] FORWARD request control_remote=%s data_dial=%s", prefix, controlRemote, requesterPeerAddr)
 	}
 
 	dialTimeout := 5 * time.Second
@@ -727,7 +764,7 @@ func (s *ProxyServer) handleForwardRequestWithConn(controlConn net.Conn, request
 	}
 
 	if strings.TrimSpace(requesterPeerAddr) == "" {
-		logging.Logf("[error] requester peer address empty, cannot open DATA channel proxy_id=%s name=%s", proxyID, name)
+		logging.Logf("%s [error] requester peer address empty, cannot open DATA channel proxy_id=%s name=%s", prefix, proxyID, name)
 		if s.collector != nil {
 			s.collector.RecordProxyError(name, "data_dial_error")
 		}
@@ -735,28 +772,28 @@ func (s *ProxyServer) handleForwardRequestWithConn(controlConn net.Conn, request
 	}
 
 	// Step 1: Connect to local backend
-	logging.Logf("[forward] connecting to backend proxy_id=%s backend=%s", proxyID, backendAddr)
+	logging.Logf("%s connecting to backend proxy_id=%s backend=%s", prefix, proxyID, backendAddr)
 	startBackendDial := time.Now()
 	backendConn, err := net.DialTimeout("tcp", backendAddr, dialTimeout)
 	backendDialDuration := time.Since(startBackendDial)
 	if err != nil {
-		logging.Logf("[error] backend dial failed proxy_id=%s backend=%s err=%v duration=%s", proxyID, backendAddr, err, backendDialDuration)
+		logging.Logf("%s [error] backend dial failed proxy_id=%s backend=%s err=%v duration=%s", prefix, proxyID, backendAddr, err, backendDialDuration)
 		if s.collector != nil {
 			s.collector.RecordProxyError(name, "backend_dial_error")
 		}
 		return
 	}
 	defer backendConn.Close()
-	logging.Logf("[forward] backend connected proxy_id=%s backend=%s duration=%s", proxyID, backendAddr, backendDialDuration)
+	logging.Logf("%s backend connected proxy_id=%s backend=%s duration=%s", prefix, proxyID, backendAddr, backendDialDuration)
 	if cfg != nil && cfg.Log.Level == "debug" {
-		logging.Logf("[debug] backend connected local=%s", backendConn.LocalAddr())
+		logging.Logf("%s [debug] backend connected local=%s", prefix, backendConn.LocalAddr())
 	}
 
 	// Step 2: Dial the requesting peer's proxy listener; first line must be DATA:proxy_id
-	logging.Logf("[data] dialing DATA channel proxy_id=%s to requester=%s", proxyID, requesterPeerAddr)
+	logging.Logf("%s [data] dialing DATA channel proxy_id=%s to requester=%s", prefix, proxyID, requesterPeerAddr)
 	dataConn, err := net.DialTimeout("tcp", requesterPeerAddr, dialTimeout)
 	if err != nil {
-		logging.Logf("[error] DATA dial failed proxy_id=%s requester=%s err=%v", proxyID, requesterPeerAddr, err)
+		logging.Logf("%s [error] DATA dial failed proxy_id=%s requester=%s err=%v", prefix, proxyID, requesterPeerAddr, err)
 		if s.collector != nil {
 			s.collector.RecordProxyError(name, "data_dial_error")
 		}
@@ -766,17 +803,17 @@ func (s *ProxyServer) handleForwardRequestWithConn(controlConn net.Conn, request
 
 	dataHeader := protocol.FormatData(proxyID)
 	if _, err := dataConn.Write([]byte(dataHeader)); err != nil {
-		logging.Logf("[error] DATA header send failed proxy_id=%s err=%v", proxyID, err)
+		logging.Logf("%s [error] DATA header send failed proxy_id=%s err=%v", prefix, proxyID, err)
 		if s.collector != nil {
 			s.collector.RecordProxyError(name, "data_header_error")
 		}
 		return
 	}
 	if cfg != nil && cfg.Log.Level == "debug" {
-		logging.Logf("[debug] DATA header sent on dedicated conn proxy_id=%s header=%q", proxyID, strings.TrimSpace(dataHeader))
+		logging.Logf("%s [debug] DATA header sent on dedicated conn proxy_id=%s header=%q", prefix, proxyID, strings.TrimSpace(dataHeader))
 	}
 
-	logging.Logf("[forward] bridge started proxy_id=%s name=%s backend=%s", proxyID, name, backendAddr)
+	logging.Logf("%s bridge started proxy_id=%s name=%s backend=%s", prefix, proxyID, name, backendAddr)
 
 	// Step 3: Bridge DATA connection <-> local backend
 	var bytesToPeer, bytesToBackend int64
@@ -786,7 +823,7 @@ func (s *ProxyServer) handleForwardRequestWithConn(controlConn net.Conn, request
 		n, e := io.Copy(dataConn, backendConn) // backend -> requesting peer
 		bytesToPeer = n
 		if cfg != nil && cfg.Log.Level == "debug" {
-			logging.Logf("[debug] backend->peer done proxy_id=%s bytes=%d err=%v", proxyID, n, e)
+			logging.Logf("%s [debug] backend->peer done proxy_id=%s bytes=%d err=%v", prefix, proxyID, n, e)
 		}
 		if tcpConn, ok := dataConn.(*net.TCPConn); ok {
 			tcpConn.CloseWrite()
@@ -798,7 +835,7 @@ func (s *ProxyServer) handleForwardRequestWithConn(controlConn net.Conn, request
 		n, e := io.Copy(backendConn, dataConn) // requesting peer -> backend
 		bytesToBackend = n
 		if cfg != nil && cfg.Log.Level == "debug" {
-			logging.Logf("[debug] peer->backend done proxy_id=%s bytes=%d err=%v", proxyID, n, e)
+			logging.Logf("%s [debug] peer->backend done proxy_id=%s bytes=%d err=%v", prefix, proxyID, n, e)
 		}
 		if tcpConn, ok := backendConn.(*net.TCPConn); ok {
 			tcpConn.CloseWrite()
@@ -810,28 +847,28 @@ func (s *ProxyServer) handleForwardRequestWithConn(controlConn net.Conn, request
 	err1 := <-errCh
 	err2 := <-errCh
 
-	logging.Logf("[forward] bridge completed proxy_id=%s name=%s bytes_to_peer=%d bytes_to_backend=%d", proxyID, name, bytesToPeer, bytesToBackend)
+	logging.Logf("%s bridge completed proxy_id=%s name=%s bytes_to_peer=%d bytes_to_backend=%d", prefix, proxyID, name, bytesToPeer, bytesToBackend)
 	if cfg != nil && cfg.Log.Level == "debug" {
-		logging.Logf("[debug] bridge errors err1=%v err2=%v", err1, err2)
+		logging.Logf("%s [debug] bridge errors err1=%v err2=%v", prefix, err1, err2)
 	}
 
 	// Return first non-nil error
 	if err1 != nil && err1 != io.EOF {
-		logging.Logf("[error] forward failed proxy_id=%s name=%s err=%v", proxyID, name, err1)
+		logging.Logf("%s [error] forward failed proxy_id=%s name=%s err=%v", prefix, proxyID, name, err1)
 		if s.collector != nil {
 			s.collector.RecordProxyError(name, "forward_io_error")
 		}
 		return
 	}
 	if err2 != nil && err2 != io.EOF {
-		logging.Logf("[error] forward failed proxy_id=%s name=%s err=%v", proxyID, name, err2)
+		logging.Logf("%s [error] forward failed proxy_id=%s name=%s err=%v", prefix, proxyID, name, err2)
 		if s.collector != nil {
 			s.collector.RecordProxyError(name, "forward_io_error")
 		}
 		return
 	}
 
-	logging.Logf("[forward] completed proxy_id=%s name=%s", proxyID, name)
+	logging.Logf("%s completed proxy_id=%s name=%s", prefix, proxyID, name)
 	if s.collector != nil {
 		s.collector.RecordForwardCommand(name)
 	}

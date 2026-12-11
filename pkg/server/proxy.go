@@ -451,12 +451,24 @@ func (s *ProxyServer) handleProxyConnectionFromInitial(conn net.Conn, cfg *confi
 	}
 
 	// Log client details - this shows whether it's local or remote
+	// All route/tunnel lines from here on carry the peer tag so operators can
+	// filter one peer's traffic with grep '\[peer=<id>\]'.
 	serviceType := "remote"
 	if client.IP == "local" {
 		serviceType = "local"
 	}
-	logging.Logf("[tunnel] client found name=%s type=%s remote_peer_addr=%s connected=%t backend=%s", clientName, serviceType, client.IP, client.Connected, client.BackendAddr)
-	logging.Logf("[route] SELECTED service=%s type=%s backend=%s peer_id=%s", clientName, serviceType, client.BackendAddr, client.PeerID)
+	routePeerTag := client.PeerID
+	if routePeerTag == "" {
+		if client.IP == "local" {
+			routePeerTag = logging.GetPeerID()
+		} else {
+			routePeerTag = client.IP
+		}
+	}
+	routePrefix := "[route][peer=" + routePeerTag + "]"
+	tunnelPrefix := "[tunnel][peer=" + routePeerTag + "]"
+	logging.Logf("%s client found name=%s type=%s remote_peer_addr=%s connected=%t backend=%s", tunnelPrefix, clientName, serviceType, client.IP, client.Connected, client.BackendAddr)
+	logging.Logf("%s SELECTED service=%s type=%s backend=%s", routePrefix, clientName, serviceType, client.BackendAddr)
 
 	// Determine forwarding method based on service location (local vs remote peer)
 	// According to design document:
@@ -464,13 +476,10 @@ func (s *ProxyServer) handleProxyConnectionFromInitial(conn net.Conn, cfg *confi
 	// - If service is remote: generate proxy_id and send FORWARD command to peer
 	if client.IP == "local" {
 		// Local service - direct forward to local backend
-		// Design doc flow: Peer A receives request for test-cluster-a.example.com:80
-		// Extract domain from Host/SNI, lookup in services map, found it's a local service,
-		// forward directly to local backend
-		logging.Logf("[route] DECISION: handle locally - name=%s backend=%s client=%s", clientName, client.BackendAddr, remote)
-		logging.Logf("[tunnel] local service direct forward name=%s backend=%s", clientName, client.BackendAddr)
+		logging.Logf("%s DECISION: handle locally - name=%s backend=%s client=%s", routePrefix, clientName, client.BackendAddr, remote)
+		logging.Logf("%s local service direct forward name=%s backend=%s", tunnelPrefix, clientName, client.BackendAddr)
 		if cfg != nil && cfg.Log.Level == "debug" {
-			logging.Logf("[debug] local service direct forward (remote=%s name=%s backend=%s)", remote, clientName, client.BackendAddr)
+			logging.Logf("%s [debug] local service direct forward (remote=%s name=%s backend=%s)", tunnelPrefix, remote, clientName, client.BackendAddr)
 		}
 
 		// Metrics callback
@@ -496,14 +505,14 @@ func (s *ProxyServer) handleProxyConnectionFromInitial(conn net.Conn, cfg *confi
 	// Extract domain from Host/SNI, lookup in services map, found it's a service from Peer A
 	// Generate unique proxy_id, send FORWARD command to Peer A
 
-	logging.Logf("[route] DECISION: forward to next proxy - name=%s peer_id=%s remote_peer_addr=%s backend=%s client=%s",
-		clientName, client.PeerID, client.IP, client.BackendAddr, remote)
+	logging.Logf("%s DECISION: forward to next proxy - name=%s remote_peer_addr=%s backend=%s client=%s",
+		routePrefix, clientName, client.IP, client.BackendAddr, remote)
 
 	// Check connection is available for remote services
 	if !client.Connected {
-		logging.Logf("[tunnel] Remote client %s (peer_id=%s remote_peer_addr=%s) not connected - cannot forward", clientName, client.PeerID, client.IP)
+		logging.Logf("%s Remote client %s (remote_peer_addr=%s) not connected - cannot forward", tunnelPrefix, clientName, client.IP)
 		if cfg != nil && cfg.Log.Level == "debug" {
-			logging.Logf("[debug] remote client not connected (remote=%s name=%s peer_id=%s remote_peer_addr=%s)", remote, clientName, client.PeerID, client.IP)
+			logging.Logf("%s [debug] remote client not connected (remote=%s name=%s remote_peer_addr=%s)", tunnelPrefix, remote, clientName, client.IP)
 		}
 		if s.collector != nil {
 			s.collector.RecordProxyError(clientName, "remote_not_connected")
@@ -517,16 +526,16 @@ func (s *ProxyServer) handleProxyConnectionFromInitial(conn net.Conn, cfg *confi
 	}
 
 	if client.Conn == nil {
-		logging.Logf("[tunnel] ERROR: Remote client %s (peer_id=%s remote_peer_addr=%s) connection is nil - cannot forward", clientName, client.PeerID, client.IP)
+		logging.Logf("%s ERROR: Remote client %s (remote_peer_addr=%s) connection is nil - cannot forward", tunnelPrefix, clientName, client.IP)
 		if cfg != nil && cfg.Log.Level == "debug" {
-			logging.Logf("[debug] remote client conn is nil (remote=%s name=%s peer_id=%s remote_peer_addr=%s)", remote, clientName, client.PeerID, client.IP)
+			logging.Logf("%s [debug] remote client conn is nil (remote=%s name=%s remote_peer_addr=%s)", tunnelPrefix, remote, clientName, client.IP)
 		}
 		// IMPORTANT: For unidirectional connections (Peer A has remote_peer_addr, Peer B doesn't):
 		// - Peer A connects to Peer B (incoming connection from Peer B's perspective)
 		// - Peer B can use this connection to send FORWARD to Peer A (TCP is bidirectional)
 		// - But if client.Conn is nil, it means the connection wasn't stored correctly
 		// This can happen if services were synced via SYNC but the connection wasn't associated
-		logging.Logf("[tunnel] WARNING: Connection is nil for peer_id=%s. This may indicate a unidirectional connection issue.", client.PeerID)
+		logging.Logf("%s WARNING: Connection is nil. This may indicate a unidirectional connection issue.", tunnelPrefix)
 		if s.collector != nil {
 			s.collector.RecordProxyError(clientName, "remote_conn_nil")
 		}
@@ -545,12 +554,12 @@ func (s *ProxyServer) handleProxyConnectionFromInitial(conn net.Conn, cfg *confi
 	peerConnClosed := client.Conn == nil || client.Conn.RemoteAddr() == nil
 	s.mu.RUnlock()
 	if peerConnClosed {
-		logging.Logf("[tunnel] Remote client %s (peer_id=%s remote_peer_addr=%s) connection is closed - cannot forward", clientName, client.PeerID, client.IP)
+		logging.Logf("%s Remote client %s (remote_peer_addr=%s) connection is closed - cannot forward", tunnelPrefix, clientName, client.IP)
 		s.mu.Lock()
 		client.Connected = false
 		s.mu.Unlock()
 		if cfg != nil && cfg.Log.Level == "debug" {
-			logging.Logf("[debug] remote client conn is closed (remote=%s name=%s peer_id=%s remote_peer_addr=%s)", remote, clientName, client.PeerID, client.IP)
+			logging.Logf("%s [debug] remote client conn is closed (remote=%s name=%s remote_peer_addr=%s)", tunnelPrefix, remote, clientName, client.IP)
 		}
 		if s.collector != nil {
 			s.collector.RecordProxyError(clientName, "remote_conn_closed")
@@ -563,8 +572,8 @@ func (s *ProxyServer) handleProxyConnectionFromInitial(conn net.Conn, cfg *confi
 		return
 	}
 
-	logging.Logf("[tunnel] remote service ready name=%s peer_id=%s remote_peer_addr=%s conn=%v connected=%t backend=%s",
-		clientName, client.PeerID, client.IP, client.Conn != nil, client.Connected, client.BackendAddr)
+	logging.Logf("%s remote service ready name=%s remote_peer_addr=%s conn=%v connected=%t backend=%s",
+		tunnelPrefix, clientName, client.IP, client.Conn != nil, client.Connected, client.BackendAddr)
 
 	// Log selected backend details after route selection.
 	if cfg != nil && cfg.Log.Level == "debug" {
@@ -572,9 +581,9 @@ func (s *ProxyServer) handleProxyConnectionFromInitial(conn net.Conn, cfg *confi
 		if backend == "" && client.IP != "" {
 			backend = net.JoinHostPort(client.IP, "80")
 		}
-		logging.Logf("[debug] selected backend (remote=%s name=%s protocol=%s backend=%s)", remote, clientName, protocol, backend)
-		logging.Logf("[debug] starting tunnel forward (remote=%s name=%s protocol=%s backend=%s peer_id=%s remote_peer_addr=%s)",
-			remote, clientName, protocol, client.BackendAddr, client.PeerID, client.IP)
+		logging.Logf("%s [debug] selected backend (remote=%s name=%s protocol=%s backend=%s)", tunnelPrefix, remote, clientName, protocol, backend)
+		logging.Logf("%s [debug] starting tunnel forward (remote=%s name=%s protocol=%s backend=%s remote_peer_addr=%s)",
+			tunnelPrefix, remote, clientName, protocol, client.BackendAddr, client.IP)
 	}
 
 	// Metrics callback
@@ -597,10 +606,10 @@ func (s *ProxyServer) handleProxyConnectionFromInitial(conn net.Conn, cfg *confi
 	// 2. Send FORWARD command: FORWARD:proxy_id:name:backend\n
 	// 3. Wait for DATA connection with matching proxy_id
 	// 4. Bridge data streams
-	logging.Logf("[route] FORWARDING to next proxy - name=%s peer_id=%s remote_peer_addr=%s backend=%s protocol=%s client=%s",
-		clientName, client.PeerID, client.IP, client.BackendAddr, protocol, remote)
-	logging.Logf("[tunnel] forwarding via tunnel name=%s backend=%s peer_id=%s remote_peer_addr=%s protocol=%s",
-		clientName, client.BackendAddr, client.PeerID, client.IP, protocol)
+	logging.Logf("%s FORWARDING to next proxy - name=%s remote_peer_addr=%s backend=%s protocol=%s client=%s",
+		routePrefix, clientName, client.IP, client.BackendAddr, protocol, remote)
+	logging.Logf("%s forwarding via tunnel name=%s backend=%s remote_peer_addr=%s protocol=%s",
+		tunnelPrefix, clientName, client.BackendAddr, client.IP, protocol)
 	s.forwardOnce(bufConn, conn, clientName, protocol, client, cfg, updateMetrics, "")
 }
 
@@ -731,6 +740,20 @@ func (s *ProxyServer) forwardOnce(srcReader io.Reader, srcConn net.Conn, name, p
 		defer s.collector.DecActiveConnection(name)
 	}
 
+	// Tag every line from this forward with the owning peer so operators can
+	// follow one peer's traffic with grep '\[peer=<id>\]'.
+	fwdPeerTag := ""
+	if client != nil {
+		fwdPeerTag = client.PeerID
+		if fwdPeerTag == "" {
+			fwdPeerTag = client.IP
+		}
+	}
+	if fwdPeerTag == "" {
+		fwdPeerTag = "-"
+	}
+	tunnelPrefix := "[tunnel][peer=" + fwdPeerTag + "]"
+
 	backendAddr := ""
 	if backendOverride != "" {
 		backendAddr = backendOverride
@@ -740,7 +763,7 @@ func (s *ProxyServer) forwardOnce(srcReader io.Reader, srcConn net.Conn, name, p
 	// Design requirement: no default value for backend address
 	// If backend is empty, this is a configuration error
 	if backendAddr == "" {
-		logging.Logf("[tunnel] ERROR: backend address is empty for service name=%s peer_id=%s", name, client.PeerID)
+		logging.Logf("%s ERROR: backend address is empty for service name=%s", tunnelPrefix, name)
 		if s.collector != nil {
 			s.collector.RecordProxyError(name, "empty_backend")
 		}
@@ -799,7 +822,7 @@ func (s *ProxyServer) forwardOnce(srcReader io.Reader, srcConn net.Conn, name, p
 	forwardConn := client.Conn
 	s.mu.RUnlock()
 	if forwardConn == nil {
-		logging.Logf("[tunnel] connection is nil before sending FORWARD name=%s peer_id=%s", name, client.PeerID)
+		logging.Logf("%s connection is nil before sending FORWARD name=%s", tunnelPrefix, name)
 		s.mu.Lock()
 		client.Connected = false
 		s.mu.Unlock()
@@ -819,7 +842,7 @@ func (s *ProxyServer) forwardOnce(srcReader io.Reader, srcConn net.Conn, name, p
 	if forwardConn.RemoteAddr() != nil {
 		remoteAddr = forwardConn.RemoteAddr().String()
 	} else {
-		logging.Logf("[tunnel] connection remote address is nil (connection closed) name=%s peer_id=%s", name, client.PeerID)
+		logging.Logf("%s connection remote address is nil (connection closed) name=%s", tunnelPrefix, name)
 		s.mu.Lock()
 		client.Connected = false
 		s.mu.Unlock()
@@ -835,8 +858,8 @@ func (s *ProxyServer) forwardOnce(srcReader io.Reader, srcConn net.Conn, name, p
 	// Format FORWARD command according to design doc
 	// Format: FORWARD:proxy_id:name:backend_addr\n
 	cmd := wire.FormatForward(proxyID, name, backendAddr)
-	logging.Logf("[tunnel] SENDING FORWARD proxy_id=%s name=%s backend=%s peer_id=%s remote_peer_addr=%s client=%s",
-		proxyID, name, backendAddr, client.PeerID, client.IP, remote)
+	logging.Logf("%s SENDING FORWARD proxy_id=%s name=%s backend=%s remote_peer_addr=%s client=%s",
+		tunnelPrefix, proxyID, name, backendAddr, client.IP, remote)
 	if cfg != nil && cfg.Log.Level == "debug" {
 		logging.Logf("[debug] FORWARD command (proxy_id=%s cmd=%q peer_remote=%s)", proxyID, strings.TrimSpace(cmd), remoteAddr)
 	}
@@ -849,7 +872,7 @@ func (s *ProxyServer) forwardOnce(srcReader io.Reader, srcConn net.Conn, name, p
 		return forwardConn.Write([]byte(cmd))
 	}()
 	if err != nil {
-		logging.Logf("[tunnel] FORWARD send failed proxy_id=%s name=%s peer_id=%s err=%v", proxyID, name, client.PeerID, err)
+		logging.Logf("%s FORWARD send failed proxy_id=%s name=%s err=%v", tunnelPrefix, proxyID, name, err)
 		s.mu.Lock()
 		client.Connected = false
 		s.mu.Unlock()
@@ -863,7 +886,7 @@ func (s *ProxyServer) forwardOnce(srcReader io.Reader, srcConn net.Conn, name, p
 		}
 		return
 	}
-	logging.Logf("[tunnel] FORWARD sent successfully proxy_id=%s name=%s peer_id=%s", proxyID, name, client.PeerID)
+	logging.Logf("%s FORWARD sent successfully proxy_id=%s name=%s", tunnelPrefix, proxyID, name)
 	if s.collector != nil {
 		s.collector.RecordForwardCommand(name)
 	}
@@ -891,7 +914,7 @@ func (s *ProxyServer) forwardOnce(srcReader io.Reader, srcConn net.Conn, name, p
 		if dataConn != nil && dataConn.RemoteAddr() != nil {
 			peer = dataConn.RemoteAddr().String()
 		}
-		logging.Logf("[tunnel] DATA received on control connection name=%s proxy_id=%s data_peer=%s", name, proxyID, peer)
+		logging.Logf("%s DATA received on control connection name=%s proxy_id=%s data_peer=%s", tunnelPrefix, name, proxyID, peer)
 		if s.collector != nil {
 			s.collector.RecordDataMatched(name)
 			s.collector.RecordDataWaitDuration(name, time.Since(waitStart))
@@ -901,7 +924,7 @@ func (s *ProxyServer) forwardOnce(srcReader io.Reader, srcConn net.Conn, name, p
 			logging.Logf("[debug] bridge start (remote=%s name=%s protocol=%s proxy_id=%s)", remote, name, protocol, proxyID)
 		}
 	case <-time.After(dataTimeout):
-		logging.Logf("[tunnel] DATA timeout on control connection proxy_id=%s name=%s peer_id=%s timeout=%s", proxyID, name, client.PeerID, dataTimeout)
+		logging.Logf("%s DATA timeout on control connection proxy_id=%s name=%s timeout=%s", tunnelPrefix, proxyID, name, dataTimeout)
 		if cfg != nil && cfg.Log.Level == "debug" {
 			logging.Logf("[debug] DATA connection timeout (proxy_id=%s client=%s name=%s timeout=%s)", proxyID, remote, name, dataTimeout)
 		}
@@ -918,7 +941,7 @@ func (s *ProxyServer) forwardOnce(srcReader io.Reader, srcConn net.Conn, name, p
 	// peer's io.Copy sees EOF and tears down instead of leaking a goroutine/fd.
 	defer dataConn.Close()
 
-	logging.Logf("[tunnel] bridge start name=%s proxy_id=%s", name, proxyID)
+	logging.Logf("%s bridge start name=%s proxy_id=%s", tunnelPrefix, name, proxyID)
 	if cfg != nil && cfg.Log.Level == "debug" {
 		logging.Logf("[debug] starting data bridge (remote=%s name=%s proxy_id=%s)", remote, name, proxyID)
 	}
@@ -968,7 +991,7 @@ func (s *ProxyServer) forwardOnce(srcReader io.Reader, srcConn net.Conn, name, p
 		if cfg != nil && cfg.Log.Level == "debug" {
 			logging.Logf("[debug] bridge error (remote=%s name=%s protocol=%s proxy_id=%s err=%v)", remote, name, protocol, proxyID, err)
 		}
-		logging.Logf("[tunnel] Proxy data error for %s: %v", name, err)
+		logging.Logf("%s Proxy data error for %s: %v", tunnelPrefix, name, err)
 		if s.collector != nil {
 			s.collector.RecordProxyError(name, "data_io_error")
 		}
